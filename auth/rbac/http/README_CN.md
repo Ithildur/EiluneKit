@@ -17,7 +17,9 @@
 | `POST /auth/logout` | 从 JSON body 吊销 `refresh_token` |
 | `GET /auth/me` | 返回当前主体 |
 
-`POST /auth/login` 接收 `username`、`password` 和可选的 `persistence`。缺省 `persistence` 表示持久 token；`session` 返回 session-only token 元数据。
+`POST /auth/login` 必须提供 `username`、`password` 和 `persistence`。`session` 对应 `session_only: true`，`persistent` 对应 `session_only: false`。省略 `persistence`、传入空字符串或不支持的值会返回 `400 invalid_persistence`。
+
+密码登录、通行密钥登录和刷新响应中的 `access_expires_at` 和 `refresh_expires_at` 分别表示访问令牌和刷新令牌的过期时间，格式为 RFC 3339。
 
 挂载与契约生成应使用同一组路由值：
 

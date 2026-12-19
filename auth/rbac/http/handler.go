@@ -35,7 +35,7 @@ type Handler struct {
 type loginRequest struct {
 	Username    string `json:"username"`
 	Password    string `json:"password" jsonschema:"writeOnly=true"`
-	Persistence string `json:"persistence,omitempty" jsonschema:"enum=,enum=persistent,enum=session"`
+	Persistence string `json:"persistence" jsonschema:"enum=persistent,enum=session"`
 }
 
 type refreshRequest struct {
@@ -49,7 +49,6 @@ type tokenResponse struct {
 	RefreshToken     string             `json:"refresh_token"`
 	AccessExpiresAt  string             `json:"access_expires_at" jsonschema:"format=date-time"`
 	RefreshExpiresAt string             `json:"refresh_expires_at" jsonschema:"format=date-time"`
-	ExpiresAt        string             `json:"expires_at" jsonschema:"format=date-time"`
 	SessionOnly      bool               `json:"session_only"`
 	User             authcore.Principal `json:"user"`
 }
@@ -318,7 +317,7 @@ func (h *Handler) lockoutKey(r *http.Request, username string) (string, error) {
 
 func loginSessionOnly(persistence string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(persistence)) {
-	case "", "persistent":
+	case "persistent":
 		return false, nil
 	case "session":
 		return true, nil
@@ -333,7 +332,6 @@ func responseFromTokens(tokens corerbac.Tokens) tokenResponse {
 		RefreshToken:     tokens.RefreshToken,
 		AccessExpiresAt:  formatTime(tokens.AccessExpiresAt),
 		RefreshExpiresAt: formatTime(tokens.RefreshExpiresAt),
-		ExpiresAt:        formatTime(tokens.AccessExpiresAt),
 		SessionOnly:      tokens.SessionOnly,
 		User:             tokens.Principal,
 	}

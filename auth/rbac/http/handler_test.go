@@ -147,7 +147,8 @@ func TestEmptyPasswordPreservesLockoutAndShortCircuit(t *testing.T) {
 	if err := handler.Register(router); err != nil {
 		t.Fatal(err)
 	}
-	wrong := `{"username":"alice","password":"wrong"}`
+	wrong := `{"username":"alice","password":"wrong","persistence":"session"}`
+	empty := `{"username":"alice","password":"","persistence":"session"}`
 	if w := serve(router, http.MethodPost, "/auth/login", wrong, nil); w.Code != http.StatusUnauthorized {
 		t.Fatalf("first failure: %d %s", w.Code, w.Body.String())
 	}
@@ -157,7 +158,7 @@ func TestEmptyPasswordPreservesLockoutAndShortCircuit(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	checks := lockout.checks
 	for range 2 {
-		if w := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":""}`, nil); w.Code != http.StatusUnauthorized {
+		if w := serve(router, http.MethodPost, "/auth/login", empty, nil); w.Code != http.StatusUnauthorized {
 			t.Fatalf("empty password unlocked the caller: %d %s", w.Code, w.Body.String())
 		}
 	}
@@ -168,7 +169,7 @@ func TestEmptyPasswordPreservesLockoutAndShortCircuit(t *testing.T) {
 		t.Fatalf("locked request reached verification: %d checks=%d", w.Code, verifications)
 	}
 	now = until
-	if w := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":""}`, nil); w.Code != http.StatusUnauthorized || verifications != 2 {
+	if w := serve(router, http.MethodPost, "/auth/login", empty, nil); w.Code != http.StatusUnauthorized || verifications != 2 {
 		t.Fatalf("expired lock did not restart counting: %d checks=%d", w.Code, verifications)
 	}
 }
@@ -213,6 +214,25 @@ func decodePayload(t *testing.T, rec *httptest.ResponseRecorder) map[string]any 
 	return payload
 }
 
+func TestLoginRequiresPersistence(t *testing.T) {
+	_, router := newTestHandler(t)
+	for _, body := range []string{
+		`null`,
+		`{"username":"alice","password":"secret"}`,
+		`{"username":"alice","password":"secret","persistence":""}`,
+		`{"username":"alice","password":"secret","persistence":"other"}`,
+	} {
+		rec := serve(router, http.MethodPost, "/auth/login", body, nil)
+		if rec.Code != http.StatusBadRequest || decodePayload(t, rec)["code"] != "invalid_persistence" {
+			t.Fatalf("login %s: status=%d body=%s", body, rec.Code, rec.Body)
+		}
+	}
+	rec := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"secret","persistence":"persistent"}`, nil)
+	if rec.Code != http.StatusOK || decodePayload(t, rec)["session_only"] != false {
+		t.Fatalf("persistent login: status=%d body=%s", rec.Code, rec.Body)
+	}
+}
+
 func TestHandlerLoginRefreshAndMeUseJSONBearerTokens(t *testing.T) {
 	_, router := newTestHandler(t)
 	login := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"secret","persistence":"session"}`, nil)
@@ -248,6 +268,17 @@ func TestHandlerLoginRefreshAndMeUseJSONBearerTokens(t *testing.T) {
 	nextRefresh, _ := refreshPayload["refresh_token"].(string)
 	if nextRefresh == "" || nextRefresh == refresh {
 		t.Fatalf("expected rotated refresh token, got %#v", refreshPayload)
+	}
+	for _, payload := range []map[string]any{loginPayload, refreshPayload} {
+		if _, exists := payload["expires_at"]; exists || payload["session_only"] != true {
+			t.Fatalf("unexpected session metadata: %#v", payload)
+		}
+		for _, key := range []string{"access_expires_at", "refresh_expires_at"} {
+			value, _ := payload[key].(string)
+			if _, err := time.Parse(time.RFC3339, value); err != nil {
+				t.Fatalf("%s: %v", key, err)
+			}
+		}
 	}
 }
 
@@ -304,8 +335,9 @@ func TestHandlerLoginUsesBoundedLockoutKey(t *testing.T) {
 
 	username := strings.Repeat("a", 900*1024)
 	body, err := json.Marshal(map[string]string{
-		"username": username,
-		"password": "wrong",
+		"username":    username,
+		"password":    "wrong",
+		"persistence": "session",
 	})
 	if err != nil {
 		t.Fatalf("marshal login body: %v", err)
@@ -374,7 +406,7 @@ func TestLoginLockoutFailuresHaveIdenticalResponses(t *testing.T) {
 				t.Fatal(err)
 			}
 			login := func(password string) *httptest.ResponseRecorder {
-				return serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"`+password+`"}`, nil)
+				return serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"`+password+`","persistence":"session"}`, nil)
 			}
 			if state == "locked" {
 				login("wrong")
@@ -421,7 +453,7 @@ func TestLoginRateLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, router := newTestHandler(t, tc.opts)
 			for i := range 6 {
-				rec := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"wrong"}`, nil)
+				rec := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"wrong","persistence":"session"}`, nil)
 				want := http.StatusUnauthorized
 				if i == 5 {
 					want = tc.wantLast
@@ -439,7 +471,7 @@ func TestLoginRateLimit(t *testing.T) {
 			RateLimit:       &rbachttp.RateLimitOptions{Requests: 1, IPv4PrefixBits: 32, ClientIPHeaders: headers},
 		})
 		for i, realIP := range []string{"203.0.113.1", "203.0.113.2"} {
-			rec := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"secret"}`, func(req *http.Request) {
+			rec := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"secret","persistence":"persistent"}`, func(req *http.Request) {
 				req.Header.Set("X-Real-IP", realIP)
 				req.Header.Set("X-Forwarded-For", "198.51.100.1")
 			})

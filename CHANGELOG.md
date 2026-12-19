@@ -4,6 +4,8 @@
 
 ### Breaking
 
+- RBAC password login now requires `persistence`. Send `"persistent"` to keep the previous default or `"session"` for a session-only login. Omitting the field or sending an empty string returns `400 invalid_persistence`.
+- RBAC password login, passkey login and refresh responses no longer include `expires_at`. Read `access_expires_at` for the same timestamp. `refresh_expires_at` and the cookie-based `auth/http` responses are unchanged.
 - Custom `rbac.TokenManager` implementations must provide `RotateRefreshTokensIf` in place of the separate `ValidateRefreshToken` and `RotateRefreshTokens` calls. Validate the token, call `allow(subject)` synchronously once, and rotate only on approval while the token remains valid. The built-in `jwt.Manager` supports both RBAC and the existing cookie API.
 - Custom `store.SessionStore` implementations must check session expiry, owner, user version and the previous refresh ID atomically in `RotateRefresh`. Redis now checks `expires_at` against server time during rotation, even if the key still exists. Keep application and Redis clocks synchronized.
 - `redissession.New` and `NewWithLimit` now return `(*Store, error)`. Handle construction errors for nil clients and clients without `ContextTimeoutEnabled`. Negative limits now return an error instead of panicking.

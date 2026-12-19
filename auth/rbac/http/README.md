@@ -17,7 +17,9 @@ Default HTTP paths:
 | `POST /auth/logout` | revokes `refresh_token` from JSON body |
 | `GET /auth/me` | returns the current principal |
 
-`POST /auth/login` accepts `username`, `password`, and optional `persistence`. Missing `persistence` defaults to persistent tokens; `session` returns session-only token metadata.
+`POST /auth/login` requires `username`, `password`, and `persistence`. Use `session` for `session_only: true` or `persistent` for `session_only: false`. Missing, empty or unsupported persistence values return `400 invalid_persistence`.
+
+Password login, passkey login and refresh return `access_expires_at` and `refresh_expires_at` as RFC 3339 timestamps for the respective tokens.
 
 Login is rate-limited to five requests per minute per client IP prefix (IPv4 /24, IPv6 /40) by default. `Options.RateLimit` uses the same options as `auth/http`; set `Disabled` when an outer limiter owns this policy. Trusted proxies and client IP headers inherit from the handler unless overridden in the rate-limit options. Refresh and other endpoints do not use this login limiter.
 
