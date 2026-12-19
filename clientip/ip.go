@@ -38,9 +38,10 @@ func FromRemote(remoteAddr string) (netip.Addr, bool) {
 }
 
 // FromRequest returns the client IP for r.
-// Call FromRequest(r, Options{TrustedProxies: ...}) when forwarded headers are trusted.
+// Only peers in TrustedProxies can supply forwarded IPs. Limit Headers to
+// the fields your proxy sanitizes or overwrites.
 // FromRequest 返回 r 的客户端 IP。
-// 需要信任转发头时，调用 FromRequest(r, Options{TrustedProxies: ...})。
+// 仅当直连方属于 TrustedProxies 时才读取转发头。Headers 应仅包含代理清理或重写的头。
 //
 // Example / 示例:
 //

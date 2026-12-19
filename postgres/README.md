@@ -50,6 +50,7 @@ Use `errors.Is` with `migration.ErrSchemaAhead`, `migration.ErrSchemaBehind`, an
 
 ## Notes
 
+- Both `pgx` and `gorm` omit `sslmode` when `Config.SSLMode` is empty. Unless overridden by settings such as `PGSSLMODE`, pgx uses `prefer`, which allows plaintext fallback. Use `disable` for intentionally unencrypted local connections. On untrusted networks, use `verify-full` with a trusted CA to require TLS and verify the server's certificate and hostname.
 - `gorm` and `pgx` expect an explicit non-nil `context.Context`
 - `pgx.NewPool` creates a pool with on-demand connections; call `pgx.Ping` when startup must verify connectivity. `Config.ConnectTimeout` limits each connection attempt and defaults to five seconds when non-positive.
 - `gorm.Connect` verifies the connection with the caller's context, using a five-second timeout when it has no deadline, and closes the SQL pool if verification fails. On success, the caller owns the pool and must close it.

@@ -2,6 +2,8 @@
 
 `http/static` 提供项目内静态目录和 SPA handler。导入路径：`github.com/Ithildur/EiluneKit/http/static`；包名：`static`。
 
+仅托管可信的构建产物。`Mount`、`SPAHandler` 和 `MountSPA` 会跟随符号链接，即使目标文件位于静态目录之外。请确认链接目标可以公开访问，并将不可信的上传文件和解压产物存放在静态目录之外。
+
 ## 快速开始
 
 ```go

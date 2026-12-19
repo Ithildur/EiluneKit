@@ -2,6 +2,8 @@
 
 `http/static` provides project-relative static directories and SPA handlers. Import path: `github.com/Ithildur/EiluneKit/http/static`; package name: `static`.
 
+Serve only trusted build output. `Mount`, `SPAHandler`, and `MountSPA` follow symbolic links, including links to files outside the static directory. Check that link targets are safe to publish and keep untrusted uploads and extracted archives out of the directory.
+
 ## Quick Start
 
 ```go

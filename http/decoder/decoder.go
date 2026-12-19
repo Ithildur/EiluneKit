@@ -32,9 +32,11 @@ type JSONOptions struct {
 }
 
 // DecodeJSONBody decodes a JSON request body.
+// It sets no size limit. Apply middleware.LimitBody or [http.MaxBytesReader] before decoding.
 // It rejects duplicate names and invalid UTF-8 and matches struct fields case-sensitively.
 // Call errors.Is(err, ErrBodyTooLarge) or errors.Is(err, ErrInvalidJSON).
 // DecodeJSONBody 解码 JSON 请求体。
+// 它不限制请求体大小。请在解码前使用 middleware.LimitBody 或 [http.MaxBytesReader] 设置上限。
 // 它拒绝重复字段名和无效 UTF-8，并区分大小写匹配结构体字段。
 // 调用 errors.Is(err, ErrBodyTooLarge) 或 errors.Is(err, ErrInvalidJSON) 判断错误。
 func DecodeJSONBody(r *http.Request, out any) error {
@@ -42,9 +44,11 @@ func DecodeJSONBody(r *http.Request, out any) error {
 }
 
 // DecodeJSONBodyWithOptions decodes a JSON request body with options.
+// Like [DecodeJSONBody], it sets no size limit.
 // It rejects duplicate names and invalid UTF-8 and matches struct fields case-sensitively.
 // Call errors.Is(err, ErrBodyTooLarge) or errors.Is(err, ErrInvalidJSON).
 // DecodeJSONBodyWithOptions 按选项解码 JSON 请求体。
+// 与 [DecodeJSONBody] 一样，它不限制请求体大小。
 // 它拒绝重复字段名和无效 UTF-8，并区分大小写匹配结构体字段。
 // 调用 errors.Is(err, ErrBodyTooLarge) 或 errors.Is(err, ErrInvalidJSON) 判断错误。
 func DecodeJSONBodyWithOptions(r *http.Request, out any, opts JSONOptions) error {

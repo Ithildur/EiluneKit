@@ -1,5 +1,7 @@
 // Package static provides static file and SPA helpers.
+// Serve only trusted assets. Handlers follow symlinks even outside the static directory.
 // Package static 提供静态文件与 SPA 辅助函数。
+// 仅托管可信资源。处理器会跟随符号链接，即使目标位于静态目录之外。
 package static
 
 import (

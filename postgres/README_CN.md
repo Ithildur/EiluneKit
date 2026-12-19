@@ -50,6 +50,7 @@ if err := migration.RequireCurrent(ctx, cfg); err != nil {
 
 ## 说明
 
+- `Config.SSLMode` 为空时，`pgx` 和 `gorm` 都会在 DSN 中省略 `sslmode`。没有 `PGSSLMODE` 等配置覆盖时，pgx 默认使用 `prefer`，允许回退到明文连接。本机连接明确无需加密时可用 `disable`。跨不可信网络连接时，请使用 `verify-full` 并配置可信 CA，以强制使用 TLS 并验证服务器证书和主机名。
 - `gorm` 和 `pgx` 需要显式提供非空 `context.Context`
 - `pgx.NewPool` 创建按需建连的连接池；启动时需要验证连通性时调用 `pgx.Ping`。`Config.ConnectTimeout` 限制每次连接尝试，非正值默认使用五秒。
 - `gorm.Connect` 使用调用方 context 验证连接，无 deadline 时使用五秒超时，验证失败会关闭 SQL 连接池。成功后连接池归调用方所有，由调用方关闭。
