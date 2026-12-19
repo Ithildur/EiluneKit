@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strings"
 )
 
@@ -27,17 +26,15 @@ type Options struct {
 // FromRemote 从 remoteAddr 解析 IP。
 func FromRemote(remoteAddr string) (netip.Addr, bool) {
 	remote := strings.TrimSpace(remoteAddr)
-	if ip, err := netip.ParseAddr(remote); err == nil {
-		return ip, true
-	}
-	host, _, err := net.SplitHostPort(remote)
-	if err == nil {
-		host = strings.TrimSpace(host)
-		if ip, err := netip.ParseAddr(host); err == nil {
-			return ip, true
+	if strings.HasPrefix(remote, "[") || strings.Count(remote, ":") == 1 {
+		host, _, err := net.SplitHostPort(remote)
+		if err != nil {
+			return netip.Addr{}, false
 		}
+		remote = strings.TrimSpace(host)
 	}
-	return netip.Addr{}, false
+	ip, err := netip.ParseAddr(remote)
+	return ip, err == nil
 }
 
 // FromRequest returns the client IP for r.
@@ -56,78 +53,76 @@ func FromRequest(r *http.Request, opts Options) (netip.Addr, bool) {
 	if !ok {
 		return netip.Addr{}, false
 	}
-	if !isTrustedIP(remote, opts.TrustedProxies) {
+	if !opts.trusted(remote) {
 		return remote, true
 	}
 
-	for _, ip := range slices.Backward(forwardedCandidates(r.Header, opts.Headers)) {
-		if !isTrustedIP(ip, opts.TrustedProxies) {
-			return ip, true
-		}
-	}
-
-	return remote, true
-}
-
-func forwardedCandidates(header http.Header, headers []string) []netip.Addr {
+	headers := opts.Headers
 	if headers == nil {
 		headers = []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "True-Client-IP", "CF-Connecting-IP"}
 	}
 	for _, name := range headers {
-		var ips []netip.Addr
-		switch http.CanonicalHeaderKey(name) {
-		case "Forwarded":
-			ips = parseForwardedForList(header.Get(name))
-		case "X-Forwarded-For":
-			ips = parseXForwardedForList(header.Get(name))
-		default:
-			if ip, err := netip.ParseAddr(strings.TrimSpace(header.Get(name))); err == nil {
-				ips = []netip.Addr{ip}
-			}
+		name = http.CanonicalHeaderKey(name)
+		raw := r.Header.Get(name)
+		if raw == "" {
+			continue
 		}
-		if len(ips) > 0 {
-			return ips
+		if ip := opts.headerIP(name, raw, remote); ip.IsValid() {
+			return ip, true
 		}
 	}
-	return nil
+	return remote, true
 }
 
-func parseForwardedForList(raw string) []netip.Addr {
-	var out []netip.Addr
-	for part := range strings.SplitSeq(raw, ",") {
-		for param := range strings.SplitSeq(part, ";") {
-			param = strings.TrimSpace(param)
-			if !strings.HasPrefix(strings.ToLower(param), "for=") {
-				continue
-			}
-			val := strings.TrimSpace(param[4:])
-			val = strings.Trim(val, "\"")
-			if host, _, err := net.SplitHostPort(val); err == nil {
-				val = host
-			}
-			val = strings.TrimPrefix(val, "[")
-			val = strings.TrimSuffix(val, "]")
-			if ip, err := netip.ParseAddr(val); err == nil {
-				out = append(out, ip)
-				break
-			}
+// Only an entirely invalid header allows a lower-priority header to be used.
+// 仅当整个请求头没有有效地址时，才使用优先级更低的请求头。
+func (opts Options) headerIP(name, raw string, remote netip.Addr) netip.Addr {
+	list := name == "X-Forwarded-For" || name == "Forwarded"
+	var fallback netip.Addr
+	for raw != "" {
+		rest, part, ok := strings.CutLast(raw, ",")
+		if !list || !ok {
+			rest, part = "", raw
+		}
+		raw = rest
+		var ip netip.Addr
+		if name == "Forwarded" {
+			ip = forwardedFor(part)
+		} else {
+			ip, _ = netip.ParseAddr(strings.TrimSpace(part))
+		}
+		if !ip.IsValid() {
+			continue
+		}
+		if !opts.trusted(ip) {
+			return ip
+		}
+		fallback = remote
+	}
+	return fallback
+}
+
+func forwardedFor(part string) netip.Addr {
+	for param := range strings.SplitSeq(part, ";") {
+		key, val, ok := strings.Cut(strings.TrimSpace(param), "=")
+		if !ok || !strings.EqualFold(key, "for") {
+			continue
+		}
+		val = strings.Trim(strings.TrimSpace(val), "\"")
+		if host, _, err := net.SplitHostPort(val); err == nil {
+			val = host
+		}
+		val = strings.TrimPrefix(val, "[")
+		val = strings.TrimSuffix(val, "]")
+		if ip, err := netip.ParseAddr(val); err == nil {
+			return ip
 		}
 	}
-	return out
+	return netip.Addr{}
 }
 
-func parseXForwardedForList(raw string) []netip.Addr {
-	var out []netip.Addr
-	for p := range strings.SplitSeq(raw, ",") {
-		if ip, err := netip.ParseAddr(strings.TrimSpace(p)); err == nil {
-			out = append(out, ip)
-		}
-	}
-	return out
-}
-
-func isTrustedIP(ip netip.Addr, trusted []netip.Prefix) bool {
-	for _, p := range trusted {
+func (opts Options) trusted(ip netip.Addr) bool {
+	for _, p := range opts.TrustedProxies {
 		if p.Contains(ip) {
 			return true
 		}

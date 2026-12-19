@@ -12,9 +12,25 @@ import (
 	"testing"
 
 	"github.com/Ithildur/EiluneKit/clientip"
+	"github.com/Ithildur/EiluneKit/logging"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 )
+
+func BenchmarkAccessLogText(b *testing.B) {
+	h := AccessLog(AccessLogOptions{
+		Logger:   logging.New(logging.Options{Writer: io.Discard}),
+		ClientIP: clientip.Options{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}},
+	})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	req := httptest.NewRequest(http.MethodGet, "/api/users", nil)
+	req.RemoteAddr = "192.0.2.10:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.1, 192.0.2.20")
+	req.Header.Set("User-Agent", "Example Client/1.0")
+	w := httptest.NewRecorder()
+	for b.Loop() {
+		h.ServeHTTP(w, req)
+	}
+}
 
 func TestClientIPOptionsAreCaptured(t *testing.T) {
 	for _, tc := range []struct {

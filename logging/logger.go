@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,8 +25,6 @@ func (l Level) String() string {
 	switch l {
 	case LevelDebug:
 		return "debug"
-	case LevelInfo:
-		return "info"
 	case LevelWarn:
 		return "warn"
 	case LevelError:
@@ -41,8 +40,6 @@ func (l Level) SlogLevel() slog.Level {
 	switch l {
 	case LevelDebug:
 		return slog.LevelDebug
-	case LevelInfo:
-		return slog.LevelInfo
 	case LevelWarn:
 		return slog.LevelWarn
 	case LevelError:
@@ -112,9 +109,7 @@ func New(opts Options) *slog.Logger {
 	if writer == nil {
 		writer = os.Stdout
 	}
-	if opts.TimeFormat == "" {
-		opts.TimeFormat = defaultTimeFormat
-	}
+	opts.TimeFormat = cmp.Or(opts.TimeFormat, defaultTimeFormat)
 
 	var handler slog.Handler
 	switch opts.Format {

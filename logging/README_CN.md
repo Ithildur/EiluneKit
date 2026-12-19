@@ -12,9 +12,9 @@ logger := logging.NewHelper(logging.New(logging.Options{
 	Level:     logging.LevelInfo,
 	AddSource: true,
 }))
-logger = logger.With(logging.String("service", "accounts"))
-logger.Info(ctx, "user saved", nil, logging.String("user_id", userID))
-logger.Error(ctx, "save user failed", err, logging.String("user_id", userID))
+logger = logger.With(slog.String("service", "accounts"))
+logger.Info(ctx, "user saved", nil, slog.String("user_id", userID))
+logger.Error(ctx, "save user failed", err, slog.String("user_id", userID))
 ```
 
 请求处理使用请求 context，启动日志使用 `context.Background()`。

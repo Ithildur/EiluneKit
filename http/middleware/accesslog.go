@@ -55,12 +55,13 @@ func AccessLog(opts AccessLogOptions) func(http.Handler) http.Handler {
 				if level < opts.MinLevel || !opts.Logger.Enabled(r.Context(), level) {
 					return
 				}
-				attrs := []slog.Attr{
+				attrs := make([]slog.Attr, 0, 8)
+				attrs = append(attrs,
 					slog.String("method", r.Method),
 					slog.String("path", r.URL.Path),
 					slog.Int("status", status),
 					slog.Int64("latency_ms", time.Since(start).Milliseconds()),
-				}
+				)
 				if !completed {
 					attrs = append(attrs, slog.Bool("aborted", true))
 				}

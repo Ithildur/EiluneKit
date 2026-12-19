@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- Replace `logging.String`, `Int`, `Int64`, `Bool`, `Float64`, `Time` and `Any` with the corresponding `log/slog` constructors.
+
 ## v0.4.6 - 2026-11-22
 
 ### Breaking

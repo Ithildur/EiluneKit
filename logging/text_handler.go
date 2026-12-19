@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -46,37 +44,38 @@ func (h *textHandler) Handle(_ context.Context, r slog.Record) error {
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	line := strings.Builder{}
-	line.WriteString(ts.Local().Format(h.timeFormat))
-	line.WriteString(" [")
-	line.WriteString(strings.ToUpper(r.Level.String()))
-	line.WriteString("] ")
-	line.WriteString(formatMessage(r.Message))
+	line := make([]byte, 0, 64+len(r.Message)+16*(len(h.attrs)+r.NumAttrs()))
+	line = ts.Local().AppendFormat(line, h.timeFormat)
+	line = append(line, " ["...)
+	line = append(line, r.Level.String()...)
+	line = append(line, "] "...)
+	line = appendMessage(line, r.Message)
 
 	if h.addSource {
 		if source := r.Source(); source != nil {
-			h.appendAttr(&line, "", slog.String(slog.SourceKey, source.File+":"+strconv.Itoa(source.Line)))
+			line = h.appendAttr(line, "", slog.String(slog.SourceKey, source.File+":"+strconv.Itoa(source.Line)))
 		}
 	}
 
 	for _, a := range h.attrs {
-		h.appendAttr(&line, a.prefix, a.attr)
+		line = h.appendAttr(line, a.prefix, a.attr)
 	}
 	r.Attrs(func(a slog.Attr) bool {
-		h.appendAttr(&line, h.groupPrefix, a)
+		line = h.appendAttr(line, h.groupPrefix, a)
 		return true
 	})
-	line.WriteByte('\n')
+	line = append(line, '\n')
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	_, err := io.WriteString(h.writer, line.String())
+	_, err := h.writer.Write(line)
 	return err
 }
 
 func (h *textHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	next := *h
-	next.attrs = slices.Clone(h.attrs)
+	next.attrs = make([]textAttr, len(h.attrs), len(h.attrs)+len(attrs))
+	copy(next.attrs, h.attrs)
 	for _, a := range attrs {
 		next.attrs = append(next.attrs, textAttr{prefix: h.groupPrefix, attr: a})
 	}
@@ -92,10 +91,10 @@ func (h *textHandler) WithGroup(name string) slog.Handler {
 	return &next
 }
 
-func (h *textHandler) appendAttr(line *strings.Builder, prefix string, a slog.Attr) {
+func (h *textHandler) appendAttr(line []byte, prefix string, a slog.Attr) []byte {
 	a.Value = a.Value.Resolve()
 	if a.Equal(slog.Attr{}) {
-		return
+		return line
 	}
 	if a.Value.Kind() == slog.KindGroup {
 		groupPrefix := prefix
@@ -103,73 +102,63 @@ func (h *textHandler) appendAttr(line *strings.Builder, prefix string, a slog.At
 			groupPrefix = groupPrefix + a.Key + "."
 		}
 		for _, child := range a.Value.Group() {
-			h.appendAttr(line, groupPrefix, child)
+			line = h.appendAttr(line, groupPrefix, child)
 		}
-		return
+		return line
 	}
 	if a.Key == "" {
-		return
+		return line
 	}
-	key := prefix + a.Key
-	line.WriteByte(' ')
-	line.WriteString(formatString(key))
-	line.WriteByte('=')
-	line.WriteString(formatValue(a.Value, h.timeFormat))
+	line = append(line, ' ')
+	line = appendField(line, prefix+a.Key)
+	line = append(line, '=')
+	return appendValue(line, a.Value, h.timeFormat)
 }
 
-func formatValue(v slog.Value, timeFormat string) string {
+func appendValue(line []byte, v slog.Value, timeFormat string) []byte {
 	switch v.Kind() {
 	case slog.KindString:
-		return formatString(v.String())
+		return appendField(line, v.String())
 	case slog.KindTime:
-		return formatString(v.Time().Local().Format(timeFormat))
+		return appendField(line, v.Time().Local().Format(timeFormat))
 	case slog.KindDuration:
-		return formatString(v.Duration().String())
+		return append(line, v.Duration().String()...)
 	case slog.KindBool:
-		return strconv.FormatBool(v.Bool())
+		return strconv.AppendBool(line, v.Bool())
 	case slog.KindInt64:
-		return strconv.FormatInt(v.Int64(), 10)
+		return strconv.AppendInt(line, v.Int64(), 10)
 	case slog.KindUint64:
-		return strconv.FormatUint(v.Uint64(), 10)
+		return strconv.AppendUint(line, v.Uint64(), 10)
 	case slog.KindFloat64:
-		return strconv.FormatFloat(v.Float64(), 'f', -1, 64)
-	case slog.KindAny:
-		if err, ok := v.Any().(error); ok {
-			return formatString(err.Error())
-		}
-		if v.Any() == nil {
-			return "null"
-		}
-		return formatString(fmt.Sprint(v.Any()))
+		return strconv.AppendFloat(line, v.Float64(), 'f', -1, 64)
+	}
+	switch value := v.Any().(type) {
+	case error:
+		return appendField(line, value.Error())
+	case nil:
+		return append(line, "null"...)
 	default:
-		return formatString(fmt.Sprint(v.Any()))
+		return appendField(line, fmt.Sprint(value))
 	}
 }
 
-func needsQuoting(s string) bool {
+func appendField(line []byte, s string) []byte {
 	if s == "" {
-		return true
+		return append(line, '"', '"')
 	}
 	for _, r := range s {
 		if r <= ' ' || r == '=' || r == '"' || !strconv.IsPrint(r) {
-			return true
+			return strconv.AppendQuote(line, s)
 		}
 	}
-	return false
+	return append(line, s...)
 }
 
-func formatString(s string) string {
-	if needsQuoting(s) {
-		return strconv.Quote(s)
-	}
-	return s
-}
-
-func formatMessage(s string) string {
+func appendMessage(line []byte, s string) []byte {
 	for _, r := range s {
 		if !strconv.IsPrint(r) {
-			return strconv.Quote(s)
+			return strconv.AppendQuote(line, s)
 		}
 	}
-	return s
+	return append(line, s...)
 }

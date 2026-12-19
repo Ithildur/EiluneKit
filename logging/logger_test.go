@@ -3,12 +3,27 @@ package logging
 import (
 	"bytes"
 	"encoding/json/v2"
+	"errors"
 	"log/slog"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestTextLogValues(t *testing.T) {
+	var out bytes.Buffer
+	logger := New(Options{Writer: &out, TimeFormat: time.DateTime})
+	logger.With("id", 7).WithGroup("job").With("name", "a b").Info("saved",
+		slog.Group("stats", "count", uint64(10), "delta", -42, "ratio", 1.25, "ok", true),
+		"at", time.Date(2026, 1, 2, 3, 4, 5, 0, time.Local),
+		"took", time.Microsecond, "err", errors.New("disk full"), "empty", "", "value", nil)
+	want := `[INFO] saved id=7 job.name="a b" job.stats.count=10 job.stats.delta=-42 job.stats.ratio=1.25 job.stats.ok=true` +
+		` job.at="2026-01-02 03:04:05" job.took=1µs job.err="disk full" job.empty="" job.value=null` + "\n"
+	if !strings.HasSuffix(out.String(), want) {
+		t.Fatalf("got %q, want suffix %q", out.String(), want)
+	}
+}
 
 func TestTextLogEscapesRecordFields(t *testing.T) {
 	for _, value := range []string{"line\nforged", "line\rforged", "tab\tvalue", "escape\x1b[31m", "delete\x7f", "next\u0085line", "line\u2028separator"} {

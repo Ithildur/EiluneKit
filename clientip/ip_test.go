@@ -3,10 +3,33 @@ package clientip_test
 import (
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/Ithildur/EiluneKit/clientip"
 )
+
+func BenchmarkFromRequest(b *testing.B) {
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "192.0.2.10:1234"
+	opts := clientip.Options{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}
+	for _, tc := range []struct{ name, xff string }{
+		{"direct", ""},
+		{"proxy", "198.51.100.1, 192.0.2.20"},
+		{"long", strings.Repeat("203.0.113.1, ", 64) + "198.51.100.1, 192.0.2.20"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var options clientip.Options
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+				options = opts
+			}
+			for b.Loop() {
+				clientip.FromRequest(req, options)
+			}
+		})
+	}
+}
 
 func TestFromRequest(t *testing.T) {
 	tests := []struct {
@@ -30,6 +53,9 @@ func TestFromRequest(t *testing.T) {
 		{name: "forwarded_ipv6_port", forwarded: `for="[2001:db8::1]:4711"`, trusted: true, wantIP: "2001:db8::1"},
 		{name: "forwarded_ipv6", forwarded: `for="[2001:db8::1]"`, trusted: true, wantIP: "2001:db8::1"},
 		{name: "forwarded_ipv4_port", forwarded: `for="198.51.100.7:4711"`, trusted: true, wantIP: "198.51.100.7"},
+		{name: "all trusted stops fallback", xff: "invalid, 192.0.2.20", forwarded: "for=198.51.100.7", trusted: true, wantIP: "192.0.2.10"},
+		{name: "invalid falls through", xff: "invalid, ", forwarded: "for=198.51.100.7", trusted: true, wantIP: "198.51.100.7"},
+		{name: "rightmost untrusted", forwarded: "for=203.0.113.1, proto=https;FOR=198.51.100.7, for=unknown, for=192.0.2.20", trusted: true, wantIP: "198.51.100.7"},
 	}
 
 	for _, tc := range tests {
@@ -89,9 +115,12 @@ func TestFromRequestHeaderOverrides(t *testing.T) {
 		{"case insensitive", []string{"x-forwarded-for"}, "192.0.2.10:1234", "198.51.100.1"},
 		{"invalid falls through", []string{"X-Bad-IP", "X-Real-IP"}, "192.0.2.10:1234", "198.51.100.2"},
 		{"custom single IP", []string{"X-Client-IP"}, "192.0.2.10:1234", "198.51.100.4"},
+		{"custom rejects lists", []string{"X-List", "X-Real-IP"}, "192.0.2.10:1234", "198.51.100.2"},
 		{"no implicit fallback", []string{"X-Missing-IP"}, "192.0.2.10:1234", "192.0.2.10"},
 		{"empty disables headers", []string{}, "192.0.2.10:1234", "192.0.2.10"},
 		{"untrusted peer", []string{"Forwarded"}, "203.0.113.10:1234", "203.0.113.10"},
+		{"bare IPv6", nil, "2001:db8::1234", "2001:db8::1234"},
+		{"IPv6 with port", nil, "[2001:db8::1]:1234", "2001:db8::1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest("GET", "http://example.com", nil)
@@ -100,6 +129,7 @@ func TestFromRequestHeaderOverrides(t *testing.T) {
 			req.Header.Set("X-Real-IP", "198.51.100.2")
 			req.Header.Set("Forwarded", "for=198.51.100.3")
 			req.Header.Set("X-Client-IP", "198.51.100.4")
+			req.Header.Set("X-List", "198.51.100.4, 192.0.2.20")
 			req.Header.Set("X-Bad-IP", "invalid")
 			ip, ok := clientip.FromRequest(req, clientip.Options{
 				TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
