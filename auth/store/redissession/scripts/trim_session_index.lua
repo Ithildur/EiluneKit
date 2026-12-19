@@ -11,11 +11,8 @@ for i = 4, #ARGV do
   redis.call("ZREM", KEYS[1], ARGV[i])
 end
 
-if redis.call("ZCARD", KEYS[1]) == 0 then
-  redis.call("DEL", KEYS[1])
-  return 1
-end
-
 local max = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
-redis.call("PEXPIRE", KEYS[1], tonumber(max[2]) * 1000 + tonumber(ARGV[1]) - tonumber(ARGV[3]))
+if max[2] then
+  redis.call("PEXPIRE", KEYS[1], tonumber(max[2]) * 1000 + tonumber(ARGV[1]) - tonumber(ARGV[3]))
+end
 return 1

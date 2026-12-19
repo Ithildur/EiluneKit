@@ -10,11 +10,8 @@ redis.call("DEL", KEYS[1])
 redis.call("ZREM", KEYS[2], ARGV[1])
 redis.call("ZREMRANGEBYSCORE", KEYS[2], "-inf", ARGV[3])
 
-if redis.call("ZCARD", KEYS[2]) == 0 then
-  redis.call("DEL", KEYS[2])
-  return 1
-end
-
 local max = redis.call("ZREVRANGE", KEYS[2], 0, 0, "WITHSCORES")
-redis.call("PEXPIRE", KEYS[2], tonumber(max[2]) * 1000 + tonumber(ARGV[2]) - tonumber(ARGV[4]))
+if max[2] then
+  redis.call("PEXPIRE", KEYS[2], tonumber(max[2]) * 1000 + tonumber(ARGV[2]) - tonumber(ARGV[4]))
+end
 return 1

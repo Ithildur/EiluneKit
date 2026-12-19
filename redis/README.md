@@ -28,7 +28,10 @@ client := goredis.NewClient(&goredis.Options{
 })
 defer client.Close()
 
-store := redissession.New(client, redissession.Options{})
+store, err := redissession.New(client, redissession.Options{})
+if err != nil {
+	return err
+}
 ```
 
 `ClearAllSessions` deletes session records and leaves stale index entries for `Sessions` to prune or the index TTL to expire. Creation also removes stale entries before rejecting a user at capacity. Concurrent logins may survive the scan and remain listed; cleanup does not provide an atomic cutoff. Until pruned, stale entries consume index space and add work to session listing.

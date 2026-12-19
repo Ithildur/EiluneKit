@@ -46,6 +46,8 @@ type SessionStore interface {
 	BumpUserVersion(ctx context.Context, userID string) (int64, error)
 	CreateSession(ctx context.Context, sessionID string, state SessionState) error
 	Session(ctx context.Context, sessionID string) (SessionState, bool, error)
+	// Atomically rotate only an unexpired session matching userID, expectedVersion and oldRefreshID.
+	// 仅当会话未过期且 userID、expectedVersion 和 oldRefreshID 均匹配时原子轮换。
 	RotateRefresh(ctx context.Context, sessionID, userID string, expectedVersion int64, oldRefreshID, newRefreshID string, exp time.Time) (bool, error)
 	RevokeSession(ctx context.Context, sessionID string) error
 }

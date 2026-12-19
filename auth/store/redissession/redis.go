@@ -3,6 +3,7 @@
 package redissession
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"errors"
@@ -75,42 +76,42 @@ var rotateRefreshScript = redis.NewScript(rotateRefreshLua)
 var trimSessionIndexScript = redis.NewScript(trimSessionIndexLua)
 
 // New returns a Redis-backed session store with a limit of 255 sessions per user.
-// The caller owns client and must enable its ContextTimeoutEnabled option for store deadlines.
+// The caller owns client. New rejects nil clients and clients without ContextTimeoutEnabled.
 // New 返回 Redis 版 session store，每个用户最多保存 255 个会话。
-// client 由调用方管理，必须启用其 ContextTimeoutEnabled 选项才能执行 store 的 deadline。
-func New(client *redis.Client, opts Options) *Store {
+// client 由调用方管理。若 client 为 nil 或未启用 ContextTimeoutEnabled，New 返回错误。
+func New(client *redis.Client, opts Options) (*Store, error) {
 	return NewWithLimit(client, opts, authstore.DefaultMaxSessionsPerUser)
 }
 
 // NewWithLimit sets the maximum number of unexpired sessions per user.
-// Zero disables the limit; negative values panic. All writers sharing a namespace must use the same limit.
+// Zero disables the limit. Negative limits return an error. All writers sharing a namespace must use the same limit.
 // Client ownership and deadline requirements are the same as New.
 // NewWithLimit 设置每个用户未过期会话的数量上限。
-// 零值禁用上限；负数会 panic。共享命名空间的所有写入方必须使用相同上限。
+// 零值禁用上限，负数返回错误。共享命名空间的所有写入方必须使用相同上限。
 // client 的所有权和 deadline 要求与 New 相同。
-func NewWithLimit(client *redis.Client, opts Options, limit int) *Store {
+func NewWithLimit(client *redis.Client, opts Options, limit int) (*Store, error) {
+	if client == nil {
+		return nil, errors.New("redissession: client is required")
+	}
+	if !client.Options().ContextTimeoutEnabled {
+		return nil, errors.New("redissession: ContextTimeoutEnabled is required")
+	}
 	if limit < 0 {
-		panic("redissession: session limit must not be negative")
+		return nil, errors.New("redissession: session limit must not be negative")
 	}
-	prefix := opts.Prefix
-	if prefix == "" {
-		prefix = "auth:jwt:"
+	if opts.ReadTimeout <= 0 {
+		opts.ReadTimeout = defaultReadTimeout
 	}
-	readTimeout := opts.ReadTimeout
-	if readTimeout <= 0 {
-		readTimeout = defaultReadTimeout
-	}
-	writeTimeout := opts.WriteTimeout
-	if writeTimeout <= 0 {
-		writeTimeout = defaultWriteTimeout
+	if opts.WriteTimeout <= 0 {
+		opts.WriteTimeout = defaultWriteTimeout
 	}
 	return &Store{
 		client:             client,
-		prefix:             prefix,
-		writeTimeout:       writeTimeout,
-		readTimeout:        readTimeout,
+		prefix:             cmp.Or(opts.Prefix, "auth:jwt:"),
+		writeTimeout:       opts.WriteTimeout,
+		readTimeout:        opts.ReadTimeout,
 		maxSessionsPerUser: limit,
-	}
+	}, nil
 }
 
 // UserVersion returns the current version for userID.
@@ -203,8 +204,6 @@ func (s *Store) CreateSession(ctx context.Context, sessionID string, state auths
 		return authstore.ErrStoreUnavailable
 	}
 	switch res {
-	case 0:
-		return errors.New("session already expired")
 	case 1:
 		return nil
 	case 2:
@@ -360,7 +359,7 @@ func (s *Store) Sessions(ctx context.Context, userID string) ([]authstore.Sessio
 	defer cancel()
 
 	key := s.userSessionsKey(userID)
-	if err := s.trimSessionIndexWithContext(ctx, key, now); err != nil {
+	if err := s.trimSessionIndex(ctx, key, now); err != nil {
 		return nil, authstore.ErrStoreUnavailable
 	}
 	ids, err := s.client.ZRangeArgs(ctx, redis.ZRangeArgs{
@@ -374,23 +373,18 @@ func (s *Store) Sessions(ctx context.Context, userID string) ([]authstore.Sessio
 	}
 
 	reads := make([]*redis.MapStringStringCmd, len(ids))
-	if _, err := s.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		for i, sessionID := range ids {
-			reads[i] = pipe.HGetAll(ctx, s.sessionKey(sessionID))
-		}
-		return nil
-	}); err != nil {
+	pipe := s.client.Pipeline()
+	for i, sessionID := range ids {
+		reads[i] = pipe.HGetAll(ctx, s.sessionKey(sessionID))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, authstore.ErrStoreUnavailable
 	}
 
 	out := make([]authstore.SessionInfo, 0, len(ids))
-	stale := make([]string, 0)
+	var stale []string
 	for i, sessionID := range ids {
-		values, err := reads[i].Result()
-		if err != nil {
-			return nil, authstore.ErrStoreUnavailable
-		}
-		state, ok, err := sessionFromHash(values)
+		state, ok, err := sessionFromHash(reads[i].Val())
 		if err != nil {
 			return nil, err
 		}
@@ -405,7 +399,7 @@ func (s *Store) Sessions(ctx context.Context, userID string) ([]authstore.Sessio
 		})
 	}
 	if len(stale) > 0 {
-		if err := s.trimSessionIndexWithContext(ctx, key, now, stale...); err != nil {
+		if err := s.trimSessionIndex(ctx, key, now, stale...); err != nil {
 			return nil, authstore.ErrStoreUnavailable
 		}
 	}
@@ -427,7 +421,25 @@ func (s *Store) ClearUserSessions(ctx context.Context, userID string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.writeTimeout)
 	defer cancel()
-	if err := s.clearUserSessionsWithContext(ctx, userID); err != nil {
+	key := s.userSessionsKey(userID)
+	ids, err := s.client.ZRange(ctx, key, 0, -1).Result()
+	if err != nil {
+		return authstore.ErrStoreUnavailable
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = s.sessionKey(id)
+	}
+	pipe := s.client.TxPipeline()
+	pipe.Del(ctx, keys...)
+	// EVAL avoids a NOSCRIPT retry after the transaction has already deleted the records.
+	// EVAL 避免事务已删除记录后再因 NOSCRIPT 重试脚本。
+	pipe.Eval(ctx, trimSessionIndexLua, []string{key}, trimIndexArgs(now, ids)...)
+	if _, err := pipe.Exec(ctx); err != nil {
 		return authstore.ErrStoreUnavailable
 	}
 	return nil
@@ -451,32 +463,6 @@ func (s *Store) ClearAllSessions(ctx context.Context) error {
 		return authstore.ErrStoreUnavailable
 	}
 	return nil
-}
-
-func (s *Store) clearUserSessionsWithContext(ctx context.Context, userID string) error {
-	key := s.userSessionsKey(userID)
-	sessionIDs, err := s.client.ZRange(ctx, key, 0, -1).Result()
-	if err != nil {
-		return err
-	}
-	if len(sessionIDs) == 0 {
-		return nil
-	}
-	now := time.Now().UTC()
-	keys := make([]string, 0, len(sessionIDs))
-	args := make([]any, 0, 3+len(sessionIDs))
-	args = append(args, sessionIndexTTLGrace.Milliseconds(), now.Unix(), now.UnixMilli())
-	for _, sessionID := range sessionIDs {
-		keys = append(keys, s.sessionKey(sessionID))
-		args = append(args, sessionID)
-	}
-	pipe := s.client.TxPipeline()
-	pipe.Del(ctx, keys...)
-	// EVAL avoids a NOSCRIPT retry after the transaction has already deleted the records.
-	// EVAL 避免事务已删除记录后再因 NOSCRIPT 重试脚本。
-	pipe.Eval(ctx, trimSessionIndexLua, []string{key}, args...)
-	_, err = pipe.Exec(ctx)
-	return err
 }
 
 func (s *Store) deleteKeysByPattern(ctx context.Context, pattern string) error {
@@ -510,14 +496,17 @@ func (s *Store) sessionKey(sessionID string) string {
 	return s.prefix + "sessions:" + sessionID
 }
 
-func (s *Store) trimSessionIndexWithContext(ctx context.Context, key string, now time.Time, sessionIDs ...string) error {
+func (s *Store) trimSessionIndex(ctx context.Context, key string, now time.Time, sessionIDs ...string) error {
+	return trimSessionIndexScript.Run(ctx, s.client, []string{key}, trimIndexArgs(now, sessionIDs)...).Err()
+}
+
+func trimIndexArgs(now time.Time, sessionIDs []string) []any {
 	args := make([]any, 0, 3+len(sessionIDs))
 	args = append(args, sessionIndexTTLGrace.Milliseconds(), now.Unix(), now.UnixMilli())
 	for _, sessionID := range sessionIDs {
 		args = append(args, sessionID)
 	}
-	_, err := trimSessionIndexScript.Run(ctx, s.client, []string{key}, args...).Result()
-	return err
+	return args
 }
 
 func ceilTTLMilliseconds(ttl time.Duration) int64 {

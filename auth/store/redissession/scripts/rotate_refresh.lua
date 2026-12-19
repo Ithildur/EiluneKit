@@ -13,25 +13,18 @@
 -- ARGV[9] = now unix seconds
 -- ARGV[10] = now unix ms
 
-local version = redis.call("GET", KEYS[1])
-if not version then
-  version = "0"
-end
-if tostring(version) ~= tostring(ARGV[1]) then
+local version = redis.call("GET", KEYS[1]) or "0"
+if version ~= ARGV[1] then
   return 0
 end
 
-local sessionUser = redis.call("HGET", KEYS[2], "user_id")
-local currentRefresh = redis.call("HGET", KEYS[2], "refresh_id")
-if not sessionUser or sessionUser ~= ARGV[2] then
+local session = redis.call("HMGET", KEYS[2], "user_id", "refresh_id", "expires_at")
+if session[1] ~= ARGV[2] or session[2] ~= ARGV[3] then
   return 0
 end
-if not currentRefresh or currentRefresh ~= ARGV[3] then
-  return 0
-end
-
-local ttl = tonumber(ARGV[6])
-if not ttl or ttl <= 0 then
+-- The request can wait in transit past expires_at while the key still has a TTL.
+-- 请求到达时可能已超过 expires_at，但键的 TTL 尚未耗尽。
+if tonumber(session[3]) <= tonumber(redis.call("TIME")[1]) then
   return 0
 end
 
@@ -42,7 +35,7 @@ redis.call("HSET", KEYS[2],
 )
 -- Refresh rotation preserves the existing session_only field.
 -- Refresh 轮换保留既有 session_only 字段。
-redis.call("PEXPIRE", KEYS[2], ttl)
+redis.call("PEXPIRE", KEYS[2], ARGV[6])
 
 redis.call("ZREMRANGEBYSCORE", KEYS[3], "-inf", ARGV[9])
 redis.call("ZADD", KEYS[3], ARGV[5], ARGV[7])

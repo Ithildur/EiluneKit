@@ -13,11 +13,6 @@
 -- ARGV[10] = max sessions per user, zero for unlimited
 -- ARGV[11] = session key prefix
 
-local ttl = tonumber(ARGV[5])
-if not ttl or ttl <= 0 then
-  return 0
-end
-
 redis.call("ZREMRANGEBYSCORE", KEYS[2], "-inf", ARGV[8])
 local limit = tonumber(ARGV[10])
 if limit > 0 and redis.call("ZCARD", KEYS[2]) >= limit then
@@ -52,7 +47,7 @@ redis.call("HSET", KEYS[1],
   "expires_at", ARGV[3],
   "session_only", ARGV[4]
 )
-redis.call("PEXPIRE", KEYS[1], ttl)
+redis.call("PEXPIRE", KEYS[1], ARGV[5])
 
 redis.call("ZADD", KEYS[2], ARGV[3], ARGV[6])
 

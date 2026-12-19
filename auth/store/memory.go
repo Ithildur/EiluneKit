@@ -3,7 +3,7 @@ package store
 import (
 	"context"
 	"errors"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -105,17 +105,21 @@ func (s *MemoryStore) CreateSession(ctx context.Context, sessionID string, state
 	if !state.ExpiresAt.After(now) {
 		return errors.New("session already expired")
 	}
-	s.pruneExpired(now, false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.maxSessionsPerUser > 0 && len(s.userSessions[state.UserID]) >= s.maxSessionsPerUser {
-		for id := range s.userSessions[state.UserID] {
+	s.pruneIfDue(now)
+	ids := s.userSessions[state.UserID]
+	if _, replacing := ids[sessionID]; replacing {
+		s.sessions[sessionID] = state
+		return nil
+	}
+	if s.maxSessionsPerUser > 0 && len(ids) >= s.maxSessionsPerUser {
+		for id := range ids {
 			if !s.sessions[id].ExpiresAt.After(now) {
 				s.deleteSession(id)
 			}
 		}
-		_, replacing := s.userSessions[state.UserID][sessionID]
-		if !replacing && len(s.userSessions[state.UserID]) >= s.maxSessionsPerUser {
+		if len(ids) >= s.maxSessionsPerUser {
 			return ErrSessionLimitReached
 		}
 	}
@@ -172,14 +176,14 @@ func (s *MemoryStore) RotateRefresh(ctx context.Context, sessionID, userID strin
 	if sessionID == "" || userID == "" || oldRefreshID == "" || newRefreshID == "" || exp.IsZero() {
 		return false, nil
 	}
-	now := time.Now().UTC()
-	if !exp.After(now) {
-		return false, errors.New("session already expired")
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now()
+	if !exp.After(now) {
+		return false, errors.New("session already expired")
+	}
 	if s.userVersions[userID] != expectedVersion {
 		return false, nil
 	}
@@ -231,11 +235,11 @@ func (s *MemoryStore) Sessions(ctx context.Context, userID string) ([]SessionInf
 		return nil, nil
 	}
 	now := time.Now().UTC()
-	s.pruneExpired(now, false)
-
 	s.mu.RLock()
-	out := make([]SessionInfo, 0)
-	for sessionID := range s.userSessions[userID] {
+	prune := s.pruneDue(now)
+	ids := s.userSessions[userID]
+	out := make([]SessionInfo, 0, len(ids))
+	for sessionID := range ids {
 		item := s.sessions[sessionID]
 		if !item.ExpiresAt.After(now) {
 			continue
@@ -248,11 +252,16 @@ func (s *MemoryStore) Sessions(ctx context.Context, userID string) ([]SessionInf
 	}
 	s.mu.RUnlock()
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].ExpiresAt.Equal(out[j].ExpiresAt) {
-			return out[i].ID < out[j].ID
+	if prune {
+		s.mu.Lock()
+		s.pruneIfDue(now)
+		s.mu.Unlock()
+	}
+	slices.SortFunc(out, func(a, b SessionInfo) int {
+		if order := a.ExpiresAt.Compare(b.ExpiresAt); order != 0 {
+			return order
 		}
-		return out[i].ExpiresAt.Before(out[j].ExpiresAt)
+		return strings.Compare(a.ID, b.ID)
 	})
 	return out, nil
 }
@@ -297,22 +306,28 @@ func (s *MemoryStore) Prune() {
 	if s == nil {
 		return
 	}
-	s.pruneExpired(time.Now().UTC(), true)
+	s.mu.Lock()
+	s.pruneExpired(time.Now().UTC())
+	s.mu.Unlock()
 }
 
-func (s *MemoryStore) pruneExpired(now time.Time, force bool) {
-	s.mu.Lock()
-	if !force && now.Sub(s.lastPrune) < time.Minute {
-		s.mu.Unlock()
-		return
+func (s *MemoryStore) pruneDue(now time.Time) bool {
+	return now.Sub(s.lastPrune) >= time.Minute
+}
+
+func (s *MemoryStore) pruneIfDue(now time.Time) {
+	if s.pruneDue(now) {
+		s.pruneExpired(now)
 	}
+}
+
+func (s *MemoryStore) pruneExpired(now time.Time) {
 	for k, v := range s.sessions {
 		if !v.ExpiresAt.After(now) {
 			s.deleteSession(k)
 		}
 	}
 	s.lastPrune = now
-	s.mu.Unlock()
 }
 
 // deleteSession updates both indexes while the caller holds s.mu for writing.

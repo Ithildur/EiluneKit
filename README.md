@@ -55,11 +55,14 @@ Static password auth ignores the request username and returns the configured use
 
 This uses in-process session storage for one process; sessions are not shared across instances and do not survive process restarts.
 
-Both built-in session stores allow up to 255 unexpired sessions per user by default. Choose a different limit in application code through `NewMemoryStoreWithLimit` or `NewWithLimit`: zero disables the limit, positive values set the maximum, and negative values panic. For example, to disable the limit:
+Both built-in session stores default to 255 unexpired sessions per user. A positive limit sets the maximum and zero disables it. For negative limits, `authstore.NewMemoryStoreWithLimit` panics and `redissession.NewWithLimit` returns an error. The following example disables the limit.
 
 ```go
 memoryStore := authstore.NewMemoryStoreWithLimit(0)
-redisStore := redissession.NewWithLimit(client, redissession.Options{}, 0)
+redisStore, err := redissession.NewWithLimit(client, redissession.Options{}, 0)
+if err != nil {
+	return err
+}
 ```
 
 Creation and capacity checks are atomic. Expired sessions do not consume slots; existing sessions are preserved and may refresh or be revoked. A full user cannot create another session: direct callers receive `authstore.ErrSessionLimitReached`, while both auth HTTP adapters return the normal `401 unauthorized` / `invalid credentials` response. No tokens or cookies are returned for the rejected login.

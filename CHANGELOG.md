@@ -4,6 +4,8 @@
 
 ### Breaking
 
+- Custom `store.SessionStore` implementations must check session expiry, owner, user version and the previous refresh ID atomically in `RotateRefresh`. Redis now checks `expires_at` against server time during rotation, even if the key still exists. Keep application and Redis clocks synchronized.
+- `redissession.New` and `NewWithLimit` now return `(*Store, error)`. Handle construction errors for nil clients and clients without `ContextTimeoutEnabled`. Negative limits now return an error instead of panicking.
 - Use `auth.NewStaticPassword`, `auth.ValidateStaticPassword` and `auth.VerifyCredential` in place of the removed `auth/http` wrappers.
 - Import `Lockout`, `MemoryLockout`, `MemoryLockoutOptions`, `NewMemoryLockout`, `LockedError`, `CapacityPolicy`, `AllowUntrackedKeys` and `RejectNewKeys` from `auth` instead of `auth/rbac`.
 - Replace `logging.String`, `Int`, `Int64`, `Bool`, `Float64`, `Time` and `Any` with the corresponding `log/slog` constructors.

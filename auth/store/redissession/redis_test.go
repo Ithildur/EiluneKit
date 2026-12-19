@@ -43,7 +43,7 @@ func TestClearUserSessionsPreservesConcurrentCreation(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			client := newTestRedisClient(t)
-			store := New(client, Options{})
+			store := newTestStore(t, client, Options{})
 			ctx := t.Context()
 			state := authstore.SessionState{UserID: "user-1", RefreshID: "refresh", ExpiresAt: time.Now().Add(2 * time.Hour)}
 			if populated {
@@ -96,8 +96,8 @@ func TestClearAllSessionsPreservesConcurrentSessionsAndNamespaces(t *testing.T) 
 	} {
 		t.Run(prefixes[0], func(t *testing.T) {
 			ctx := t.Context()
-			own := New(client, Options{Prefix: prefixes[0]})
-			other := New(client, Options{Prefix: prefixes[1]})
+			own := newTestStore(t, client, Options{Prefix: prefixes[0]})
+			other := newTestStore(t, client, Options{Prefix: prefixes[1]})
 			state := authstore.SessionState{UserID: "user-1", RefreshID: "refresh", ExpiresAt: time.Now().Add(time.Hour)}
 			if err := other.CreateSession(ctx, "session", state); err != nil {
 				t.Fatal(err)
@@ -164,7 +164,7 @@ func TestClearAllSessionsPreservesConcurrentSessionsAndNamespaces(t *testing.T) 
 
 func TestStoreDeadlinesWithKitClient(t *testing.T) {
 	client := newTestRedisClient(t)
-	store := New(client, Options{ReadTimeout: 20 * time.Millisecond, WriteTimeout: 20 * time.Millisecond})
+	store := newTestStore(t, client, Options{ReadTimeout: 20 * time.Millisecond, WriteTimeout: 20 * time.Millisecond})
 	for _, operation := range []struct {
 		name string
 		run  func(context.Context, string) (int64, error)
@@ -186,9 +186,29 @@ func TestStoreDeadlinesWithKitClient(t *testing.T) {
 	}
 }
 
+func TestStoreConfiguration(t *testing.T) {
+	if store, err := New(nil, Options{}); err == nil || store != nil {
+		t.Fatal("accepted nil client")
+	}
+	disabled := redis.NewClient(&redis.Options{})
+	defer disabled.Close()
+	if store, err := New(disabled, Options{}); err == nil || store != nil {
+		t.Fatal("accepted client without context deadlines")
+	}
+	client := redis.NewClient(&redis.Options{ContextTimeoutEnabled: true})
+	defer client.Close()
+	if store, err := NewWithLimit(client, Options{}, -1); err == nil || store != nil {
+		t.Fatal("accepted negative limit")
+	}
+	if _, err := NewWithLimit(client, Options{}, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStoreRevokeSessionMapsBackendErrors(t *testing.T) {
 	client := redis.NewClient(&redis.Options{
-		Addr: "127.0.0.1:6379",
+		Addr:                  "127.0.0.1:6379",
+		ContextTimeoutEnabled: true,
 		Dialer: func(context.Context, string, string) (net.Conn, error) {
 			return nil, errors.New("dial failed")
 		},
@@ -197,7 +217,7 @@ func TestStoreRevokeSessionMapsBackendErrors(t *testing.T) {
 		_ = client.Close()
 	})
 
-	store := New(client, Options{
+	store := newTestStore(t, client, Options{
 		WriteTimeout: 50 * time.Millisecond,
 	})
 
@@ -207,10 +227,28 @@ func TestStoreRevokeSessionMapsBackendErrors(t *testing.T) {
 	}
 }
 
+func TestRefreshRejectsExpiredSessionBeforeKeyEviction(t *testing.T) {
+	client := newTestRedisClient(t)
+	store := newTestStore(t, client, Options{})
+	ctx := t.Context()
+	exp := time.Now().Add(time.Hour)
+	if err := store.CreateSession(ctx, "sid", authstore.SessionState{
+		UserID: "user", RefreshID: "old", ExpiresAt: exp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.HSet(ctx, store.sessionKey("sid"), "expires_at", time.Now().Unix()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.RotateRefresh(ctx, "sid", "user", 0, "old", "new", exp); err != nil || ok {
+		t.Fatalf("expired session: rotated=%v error=%v", ok, err)
+	}
+}
+
 func TestStoreSessionIndexLifecycle(t *testing.T) {
 	client := newTestRedisClient(t)
 	ctx := t.Context()
-	store := New(client, Options{Prefix: "test:" + t.Name() + ":"})
+	store := newTestStore(t, client, Options{Prefix: "test:" + t.Name() + ":"})
 	userID := "user-1"
 	key := store.userSessionsKey(userID)
 	now := time.Now()
@@ -285,6 +323,15 @@ func assertIndexTTL(t *testing.T, client *redis.Client, key string, exp time.Tim
 	if ttl < minTTL || ttl > maxTTL {
 		t.Fatalf("expected index TTL between %s and %s, got %s", minTTL, maxTTL, ttl)
 	}
+}
+
+func newTestStore(t *testing.T, client *redis.Client, opts Options) *Store {
+	t.Helper()
+	store, err := New(client, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
 }
 
 func newTestRedisClient(t *testing.T) *redis.Client {

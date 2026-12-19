@@ -2,11 +2,53 @@ package store
 
 import (
 	"context"
+	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func BenchmarkMemoryStoreSessions(b *testing.B) {
+	s := NewMemoryStore()
+	ctx := b.Context()
+	state := SessionState{UserID: "user", RefreshID: "refresh", ExpiresAt: time.Now().Add(time.Hour)}
+	for i := range DefaultMaxSessionsPerUser {
+		if err := s.CreateSession(ctx, strconv.Itoa(i), state); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for b.Loop() {
+		if _, err := s.Sessions(ctx, state.UserID); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestMemoryStoreReplaceAtLimit(t *testing.T) {
+	s := NewMemoryStoreWithLimit(1)
+	ctx := t.Context()
+	state := SessionState{UserID: "alice", RefreshID: "one", ExpiresAt: time.Now().Add(time.Hour)}
+	if err := s.CreateSession(ctx, "a", state); err != nil {
+		t.Fatal(err)
+	}
+	state.RefreshID = "two"
+	if err := s.CreateSession(ctx, "a", state); err != nil {
+		t.Fatal(err)
+	}
+	other := state
+	other.UserID = "bob"
+	if err := s.CreateSession(ctx, "b", other); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSession(ctx, "a", other); !errors.Is(err, ErrSessionLimitReached) {
+		t.Fatalf("move to full user: %v", err)
+	}
+	if got, ok, err := s.Session(ctx, "a"); err != nil || !ok || got != state {
+		t.Fatalf("session after rejected move: %#v, found=%v err=%v", got, ok, err)
+	}
+}
 
 func TestMemoryStoreRotateRefreshConcurrentSingleSuccess(t *testing.T) {
 	s := NewMemoryStore()
