@@ -17,7 +17,7 @@ go get github.com/Ithildur/EiluneKit@latest
 ## 设计
 
 - `auth` 提供通用 principal 辅助和与传输层无关的认证流程。`auth/http` 将默认 session auth flow 适配到 HTTP；`auth/rbac` 和 `auth/rbac/http` 处理多用户 JSON bearer 认证。
-- `http/routes` 让路由元数据贴着 handler。`Route` 是数据模型；推荐用 `Blueprint` 构建。`NewHandler` 接收应用提供的中间件和失败响应，构建完整 HTTP handler。
+- `http/routes` 用 `NewBlueprint()` 注册泛型处理函数，按结构体标签绑定请求。原生 HTTP 处理函数使用 `Route.Handler`。
 - 内置 auth 是可选模块。应用可以使用自己的中间件、主体、会话和登录路由，见[应用认证接入](http/routes/README_CN.md#应用认证接入)。
 - `tools/openapi` 根据最终路由元数据生成并校验 OpenAPI 3.1 JSON。生成器不参与运行时校验。
 - `http/static` 从项目内相对路径（例如 `dist`、`web/dist`）挂载静态文件和 SPA。

@@ -14,7 +14,7 @@ import (
 func TestBlueprintHandlerSignatures(t *testing.T) {
 	type handler func(http.ResponseWriter, *http.Request)
 	type paramsHandler func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string, string, string, string)
-	b := routes.NewBlueprint()
+	b := routes.NewBlueprintLegacy()
 	b.Get("/status", "", handler(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ready") }))
 	b.Get("/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}/{i}/{j}", "",
 		func(w http.ResponseWriter, r *http.Request, a, b, c, d, e, f, g, h, i, j string) {
@@ -44,7 +44,7 @@ func TestBlueprintHandlerSignatures(t *testing.T) {
 func TestBlueprintRejectsNilHandlers(t *testing.T) {
 	type handler func(http.ResponseWriter, *http.Request)
 	type paramsHandler func(http.ResponseWriter, *http.Request, string)
-	b := routes.NewBlueprint()
+	b := routes.NewBlueprintLegacy()
 	for _, test := range []struct {
 		name     string
 		register func()
@@ -68,7 +68,7 @@ func TestBlueprintRejectsNilHandlers(t *testing.T) {
 }
 
 func TestBlueprintRejectsInvalidBindings(t *testing.T) {
-	b := routes.NewBlueprint()
+	b := routes.NewBlueprintLegacy()
 	b.Get("/remotes/{id}", "", func(http.ResponseWriter, *http.Request, string, string) {})
 	for _, test := range []struct{ prefix, want string }{
 		{"", "handler expects 2 path params, route has 1"},
@@ -84,7 +84,7 @@ func TestBlueprintRejectsInvalidBindings(t *testing.T) {
 }
 
 func TestBlueprintBindingsAreIndependent(t *testing.T) {
-	b := routes.NewBlueprint()
+	b := routes.NewBlueprintLegacy()
 	b.Get("/{item}", "", func(w http.ResponseWriter, r *http.Request, owner, item string) {
 		_, _ = io.WriteString(w, owner+"/"+item)
 	})
@@ -126,7 +126,7 @@ func TestBlueprintPathValues(t *testing.T) {
 		{name: "clear", pattern: "/{id}", target: "/original", want: "", override: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			b := routes.NewBlueprint()
+			b := routes.NewBlueprintLegacy()
 			b.Get(test.pattern, "", func(w http.ResponseWriter, r *http.Request, value string) { _, _ = io.WriteString(w, value) },
 				routes.Use(func(next http.Handler) http.Handler {
 					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

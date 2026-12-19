@@ -4,7 +4,7 @@
 
 ## 使用
 
-使用 `routes.Blueprint` 声明和组合端点，再将最终路由列表交给 `routes.NewHandler`。`routes.Route` 也接受任意 `http.Handler`。应用需要管理已有 chi 路由器或直接汇总路由切片时，仍可使用 `routes.Mount` 和 `routes.Router`。
+使用 `routes.Blueprint` 声明和组合端点，再将最终路由列表交给 `routes.NewHandler`。`routes.Route` 也接受任意 `http.Handler`。用 `routes.WithPrefix` 为路由切片添加前缀，按顺序合并后可通过 `routes.Mount` 挂载到已有的 chi 路由器。
 
 `Blueprint` 方法依次接收 `path`、`summary`、handler 函数或方法值，以及路由选项。
 
@@ -85,53 +85,129 @@ SPA 兜底应通过 `NotFound` 接入，不要在 API 端点旁注册全局 `/*`
 
 ## Blueprint
 
+`NewBlueprint()` 的 `Get`、`Post`、`Put`、`Patch`、`Delete` 和 `Handle` 从 `func(context.Context, Req) (Resp, error)` 推导请求和响应类型。无输入时使用 `struct{}`。
+
 ```go
-bearer, err := authhttp.RequireBearer(manager)
-if err != nil {
-	return err
+type renameRequest struct {
+	Tenant string `path:"tenant"`
+	ID     int64  `path:"id"`
+	Notify bool   `query:"notify" default:"true"`
+	Trace  string `header:"X-Trace,required"`
+	Name   string `json:"name"`
 }
 
-updater := routes.NewBlueprint(
-	routes.DefaultTags("updater"),
-	routes.DefaultAuth(routes.AuthRequired),
-	routes.DefaultMiddleware(bearer),
-)
-updater.Get(
-	"/remotes/{remoteID}",
-	"Get remote",
-	remote,
-	routes.OperationID("getRemote"),
-	routes.JSONResponse(http.StatusOK, "Remote", routes.SchemaOf[remoteResponse]("Remote")),
-	routes.Security(routes.SecurityRequirement{
-		{
-			Name:   "BearerAuth",
-			Type:   routes.SecurityHTTP,
-			Scheme: "bearer",
-		},
-	}),
-)
+type itemResponse struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
 
+func rename(ctx context.Context, req renameRequest) (itemResponse, error) {
+	return items.Rename(ctx, req.Tenant, req.ID, req.Name, req.Notify, req.Trace)
+}
+```
+
+```go
 api := routes.NewBlueprint()
-api.Include("/updater", updater)
-
-routeList := api.RoutesAt("/api")
-err = routes.Mount(r, "", routeList)
+api.Patch("/items/{id}", "Rename item", rename,
+	routes.OperationID("renameItem"),
+	routes.Use(middleware.LimitBody(1<<20)),
+)
+routeList := api.RoutesAt("/tenants/{tenant}")
+handler, err := routes.NewHandler(routeList, routes.HandlerOptions{})
 ```
 
-handler 可以在 `*http.Request` 后接收最多 15 个动态 path 值。
-最终挂载路由里的动态 path 名必须唯一。
+示例中 `items` 由应用提供。请求 `PATCH /tenants/acme/items/42?notify=false` 携带 `X-Trace`、`Content-Type: application/json` 和 `{"name":"kit"}` 时，处理函数收到 `ID=42`、`Tenant="acme"` 和 `Notify=false`。
 
-参数值取自 `Request.PathValue`，按最终路径中的顺序传入，包含动态前缀和 `*`。路由中间件可以通过 `Request.SetPathValue` 覆盖参数，包括空字符串。
+- 编译器检查函数签名。注册时解析标签和默认值，非结构体请求、来源冲突、缺少标签或不支持的参数类型会 panic。只有导出字段可以声明输入绑定。每个导出字段声明一个来源，忽略字段用 `json:"-"`。
+- 注册时检查请求和响应结构体中的 JSON 字段名冲突，包括嵌套结构体。为避免调用业务解码方法，带自定义解码器的类型跳过这项检查。未导出的嵌入字段需用 `json:"-"` 排除。只有纯 JSON 请求模型可以自定义整个请求的解码方式。混合绑定时可在具名请求体字段上实现自定义解码。
+- 挂载时按名称核对所有 `path` 标签和最终路径，包括动态前缀和 `*`。名称必须唯一，字段顺序不限，没有 15 个参数的限制。
+- `path`、`query`、`header` 支持字符串、布尔值、十进制有符号和无符号整数（不含 `uintptr`）、有限浮点数和 `uuid.UUID`。查询参数和请求头只接收单值，缺失时使用零值或 `default`。加 `,required` 要求该参数存在，不能同时声明默认值。
+- 请求头名称必须是合法的 HTTP token。`header:"Host"` 读取 `Request.Host`。注册时禁止用 `header` 标签声明 OpenAPI 保留的 `Accept`、`Authorization` 和 `Content-Type`。可通过 `routes.HTTP(ctx).Request.Header` 或中间件读取这些请求头。
+- JSON 请求和响应中的时长需要明确单位。注册时拒绝直接使用 `time.Duration`。可使用 `TimeoutMS int64` 这样的整数字段，或自定义 JSON 编码或解码的类型。
+- 有 `json` 字段时必须提交非 null 的 `application/json` 请求体。字段名区分大小写，未知字段忽略，缺失字段取零值。请求体不能覆盖其他来源的字段。按需用 `LimitBody` 限制大小。
+- 纯 JSON 请求直接解码到请求类型。参数绑定和混合请求按预先记录的字段索引用反射赋值。参数或 JSON 错误返回 400，超出配置的大小限制返回 413，媒体类型错误返回 415。
+
+用 `struct{}` 表示空输入或空输出。请求类型为 `struct{}` 时无需绑定参数。响应类型为 `struct{}` 时成功默认返回 204 空响应，其他类型默认返回 200 JSON。OpenAPI 使用相同的状态码和响应体。
 
 ```go
-func remote(w http.ResponseWriter, r *http.Request, remoteID string) {
-	_ = remoteID
+type deleteRequest struct {
+	ID int64 `path:"id"`
+}
+
+func deleteItem(ctx context.Context, req deleteRequest) (struct{}, error) {
+	return struct{}{}, items.Delete(ctx, req.ID)
+}
+
+func logout(ctx context.Context, _ struct{}) (struct{}, error) {
+	return struct{}{}, sessions.Logout(ctx)
 }
 ```
 
-对于带额外 string 参数的 handler，Blueprint 会将缺失的具名 path 参数元数据补齐为必填 string。使用 `routes.Parameters` 显式提供 schema 或描述；显式条目保留原样，仍由 OpenAPI 生成执行校验。标准双参数 handler 和通过 `Route.Handler` 添加的路由需要显式声明端点 path 参数元数据。OpenAPI 生成仍不支持通配符路由。
+```go
+api.Post("/items", "Create item", createItem, routes.Status(http.StatusCreated))
+api.Delete("/items/{id}", "Delete item", deleteItem)
+api.Post("/logout", "Log out", logout)
+```
 
-`Blueprint.Routes()` 和 `RoutesAt()` 返回拥有所有权的 `[]routes.Route` 副本。挂载和契约生成应使用同一组最终路由。动态前缀参数默认为必填的 string path 参数；显式元数据优先。
+用 `routes.Status` 覆盖默认成功状态码。例如，返回 `struct{}` 时可用 `routes.Status(http.StatusOK)` 发送 200 和 JSON 对象 `{}`。HEAD 与 GET 共用 JSON 编码和错误处理逻辑，HTTP 服务器会省略响应体。处理函数返回 204 或 205 时必须使用 `struct{}`。默认响应声明冲突、传给 `routes.Status` 的状态码超出 200–299 或在 Legacy 上使用 `routes.Status` 都会在注册时 panic。额外响应可以描述中间件的行为，不受处理函数返回类型限制。任何 204 或 205 声明都不能带响应体。
+
+使用 `routes.Error(status, code, message)` 指定业务错误的 HTTP 状态码和公开的 JSON 字段。
+
+```go
+if errors.Is(err, ErrItemNotFound) {
+	return itemResponse{}, routes.Error(http.StatusNotFound, "item_not_found", "找不到该条目")
+}
+```
+
+用 `%w` 包装后仍返回指定的状态码和原始 `code`、`message`，包装信息不会发送给客户端。普通错误、超出 400–599 的错误状态码和响应编码失败均返回 500 `internal_error`。
+
+强类型端点自动在 OpenAPI 中声明 `4XX` 和 `5XX`，共用 `response.ErrorResponse` 结构。上例的 404 默认由 `4XX` 覆盖。要在文档中单独列出 404，可添加 `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`。具体状态码优先于范围，文档选项不改变实际响应。
+
+对于强类型 HEAD 端点，OpenAPI 保留响应描述和响应头，省略所有响应体，包括显式声明的响应体。
+
+### 访问 HTTP 请求和响应
+
+强类型处理函数可直接使用 `routes.HTTP(ctx)`。例如，更新资源时默认返回 200，首次创建时改为 201。
+
+```go
+func putItem(ctx context.Context, req putRequest) (itemResponse, error) {
+	h := routes.HTTP(ctx)
+	item, created, err := items.Put(ctx, req, h.Request.Header.Get("If-Match"))
+	if err != nil {
+		return itemResponse{}, err
+	}
+	if created {
+		h.SetStatus(http.StatusCreated)
+		h.Header().Set("Location", h.Request.URL.Path)
+	}
+	return item, nil
+}
+```
+
+- `h.Request` 是经过中间件处理的请求。进入处理函数时，标签绑定已读取声明的 JSON 请求体。
+- `h.Header()` 返回暂存的响应头。提交时同名字段覆盖中间件的值，`Set-Cookie` 追加。可多次调用 `h.SetCookie(cookie)`。
+- `h.SetStatus(code)` 只覆盖本次请求的成功状态码。非 2xx 状态码，或为非 `struct{}` 结果设置 204、205，会 panic。OpenAPI 保留注册时的成功状态码，用 `routes.JSONResponse` 或 `routes.EmptyResponse` 补充动态响应。
+- 处理函数返回错误或 JSON 编码失败时，框架丢弃暂存的响应头、Cookie 和状态码，保留中间件已设置的响应头。
+
+使用处理函数收到的 `ctx` 或其派生 context。仅在处理函数执行期间同步访问 HTTP 状态。传入不含该状态的 context 会 panic。中间件、原生 `Route.Handler` 和 Legacy 处理函数直接使用各自的 HTTP 参数。
+
+### 原生 HTTP 处理函数
+
+需要流式传输或直接控制响应时，在同一个蓝图中注册 `http.Handler`。
+
+```go
+api.Add(routes.Route{
+	Method:  http.MethodGet,
+	Path:    "/events",
+	Handler: http.HandlerFunc(streamEvents),
+})
+```
+
+用 `r.PathValue(name)` 读取路径参数。生成 OpenAPI 时需显式声明端点路径参数，通配符路由暂不支持生成 OpenAPI。
+
+用 `NewBlueprintLegacy()` 注册的处理函数可按最终路径顺序接收最多 15 个字符串位置参数，包括前缀参数和 `*`。具名参数默认为必填字符串，可用 `routes.Parameters` 覆盖。两种蓝图均支持 `Include`。
+
+`Blueprint.Routes()` 和 `RoutesAt()` 返回拥有所有权的 `[]routes.Route` 副本。挂载和契约生成应使用同一组最终路由。原生 HTTP 处理函数的动态前缀参数默认为必填字符串，显式元数据优先。
 
 在启动阶段完成 Blueprint 构建和挂载，开始服务后不再修改路由或中间件配置。同一个 Blueprint 可以挂载到不同前缀，每次挂载的参数绑定相互独立。异步任务应显式接收需要的参数值，不要在路由返回后访问 chi 的路由 context 或继续使用 `ResponseWriter`。
 
@@ -204,12 +280,28 @@ spec, err := openapi.Generate(routeList, openapi.Options{
 })
 ```
 
-每个生成的 operation 必须显式提供全局唯一的 `OperationID` 和至少一个响应。Blueprint 会为带额外 string 参数的 handler 推导默认 path 参数元数据。显式参数元数据、请求体、响应体和 security 通过路由 option 声明。具名 `SchemaOf` 会生成稳定的 component。
+每个 operation 都需要显式指定全局唯一的 `OperationID`，并声明至少一个响应。`Blueprint` 自动从标签和函数签名推导参数、JSON 请求体、成功及错误响应。`default` 只在绑定时生效。用路由选项补充安全方案和其他响应。具名 `SchemaOf` 会生成稳定的 component。
 
-应用类型的自定义 JSON 编码与反射结果不同时，使用 `JSONSchemaAlias() any` 描述 wire 类型。例如，编码为十进制 JSON string 的数量类型：
+指针类型允许 JSON `null`。例如，`Name *string` 可以是必填字段，同时允许值为 `null`。使用 `omitempty` 或 `omitzero` 将字段标为可选。显式声明 `jsonschema:"nullable"` 也允许 `null`。如果 `JSONSchemaProperty(name string) any` 返回非 nil 值，属性的 schema 和可空性由该值的类型决定。嵌入字段使用声明该字段的结构体上的方法。
+
+用 `JSONSchemaAlias() any` 声明编码后的类型，嵌套使用时也生效。比如，编码为十进制字符串的数量类型可返回 `""`。schema 生成器对 `json:",embed"`、字段遮蔽或嵌入指针为 nil 的处理可能与 JSON v2 不同。字段集合固定时，可返回与实际 JSON 对象一致的扁平结构体。
 
 ```go
-func (ByteQuantity) JSONSchemaAlias() any { return "" }
+type Item struct {
+	Info Details `json:",embed"`
+	Name string  `json:"name"`
+}
+
+type Details struct {
+	ID int64 `json:"id"`
+}
+
+func (Item) JSONSchemaAlias() any {
+	return struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}{}
+}
 ```
 
 该方法只描述 schema 类型，不改变 JSON 编码，也不执行运行时验证。生成的 schema 应以真实编码后的 payload 校验，尤其是使用自定义 marshaler 时。

@@ -1,6 +1,7 @@
 package response_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,10 +16,10 @@ import (
 
 func ExampleNotFound() {
 	api := routes.NewBlueprint()
-	endpoint := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }
+	endpoint := func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil }
 	api.Get("/items", "", endpoint)
 	api.Get("/private", "", endpoint, routes.Auth(routes.AuthRequired))
-	api.Get("/panic", "", func(http.ResponseWriter, *http.Request) { panic("private details") })
+	api.Get("/panic", "", func(context.Context, struct{}) (struct{}, error) { panic("private details") })
 	h, err := routes.NewHandler(api.Routes(), routes.HandlerOptions{
 		NotFound:         response.NotFound(),
 		MethodNotAllowed: response.MethodNotAllowed(),
@@ -53,7 +54,7 @@ func ExampleNotFound() {
 
 func ExampleUnauthorized_custom() {
 	api := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired))
-	api.Get("/account", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	api.Get("/account", "", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
 	h, err := routes.NewHandler(api.Routes(), routes.HandlerOptions{
 		NotFound: response.NotFound(),
 		Unauthorized: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

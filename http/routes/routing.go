@@ -3,11 +3,11 @@
 package routes
 
 import (
+	"cmp"
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/Ithildur/EiluneKit/internal/routepath"
@@ -62,12 +62,8 @@ type Route struct {
 // Clone 返回 r 的副本。
 func (r Route) Clone() Route {
 	out := r
-	if r.Tags != nil {
-		out.Tags = append([]string(nil), r.Tags...)
-	}
-	if r.Middleware != nil {
-		out.Middleware = append([]Middleware(nil), r.Middleware...)
-	}
+	out.Tags = append([]string(nil), r.Tags...)
+	out.Middleware = append([]Middleware(nil), r.Middleware...)
 	out.Parameters = slices.Clone(r.Parameters)
 	if r.RequestBody != nil {
 		out.RequestBody = new(r.RequestBody.clone())
@@ -134,18 +130,20 @@ func MountWithOptions(r chi.Router, prefix string, routes []Route, opts MountOpt
 		}
 
 		handler := raw.Handler
-		if params, ok := handler.(*paramHandler); ok {
+		if params, ok := handler.(interface {
+			bindPath(string) (http.HandlerFunc, error)
+		}); ok {
 			handler, err = params.bindPath(path)
 			if err != nil {
 				return fmt.Errorf("routes: route[%d] %s %s: %w", i, method, path, err)
 			}
 		}
-		switch auth := effectiveAuth(raw.Auth); auth {
-		case AuthPublic, AuthOptional:
+		switch raw.Auth {
+		case "", AuthPublic, AuthOptional:
 		case AuthRequired:
 			handler = requireAuthenticated(handler, opts.Unauthorized)
 		default:
-			return fmt.Errorf("routes: route[%d] %s %s: unsupported auth requirement %q", i, method, path, auth)
+			return fmt.Errorf("routes: route[%d] %s %s: unsupported auth requirement %q", i, method, path, raw.Auth)
 		}
 
 		// Let chi validate its method and pattern syntax without touching the live router.
@@ -198,7 +196,6 @@ func ExportJSON(routes []Route) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sortExportRoutes(exported)
 	return json.Marshal(exported)
 }
 
@@ -214,7 +211,6 @@ func ExportMarkdown(routes []Route) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sortExportRoutes(exported)
 
 	for _, rt := range exported {
 		tags := strings.Join(rt.Tags, ", ")
@@ -231,30 +227,43 @@ func ExportMarkdown(routes []Route) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-func sortExportRoutes(exported []exportRoute) {
-	for i := range exported {
-		if len(exported[i].Tags) > 1 {
-			sort.Strings(exported[i].Tags)
-		}
+// WithTags returns routes with tags appended.
+// WithTags 返回追加 tags 后的路由副本。
+func WithTags(routes []Route, tags ...string) []Route {
+	out := cloneRoutes(routes)
+	if len(tags) == 0 {
+		return out
 	}
 
-	sort.SliceStable(exported, func(i, j int) bool {
-		if exported[i].Path == exported[j].Path {
-			return exported[i].Method < exported[j].Method
-		}
-		return exported[i].Path < exported[j].Path
-	})
+	for i := range out {
+		out[i].Tags = append(out[i].Tags, tags...)
+	}
+	return out
+}
+
+// WithMiddleware returns routes with prepended middleware.
+// WithMiddleware 返回预置最外层中间件后的路由副本。
+func WithMiddleware(routes []Route, mws ...Middleware) []Route {
+	out := cloneRoutes(routes)
+	if len(mws) == 0 {
+		return out
+	}
+
+	for i := range out {
+		out[i].Middleware = slices.Concat(mws, out[i].Middleware)
+	}
+	return out
 }
 
 // WithPrefix returns routes with prefix applied.
 // Empty paths add no suffix; slash paths preserve their trailing slash.
-// Dynamic prefix parameters default to required string path parameters.
+// Typed handlers declare prefix parameters. Other handlers default to required strings.
 // Existing path parameter metadata takes precedence.
 // Non-empty paths and prefixes start with a single slash; prefixes have no trailing slash.
 // Invalid path or prefix syntax and empty combined paths panic.
 // WithPrefix 返回添加 prefix 后的路由副本。
 // 空 path 不添加后缀；斜线路径保留尾斜线。
-// 动态前缀参数默认成为必填的 string path 参数。
+// 强类型处理函数需声明前缀参数，其他处理函数的前缀参数默认为必填字符串。
 // 已有的 path 参数元数据优先。
 // 非空路径和前缀以单个斜线开头；前缀没有尾斜线。
 // 路径或前缀语法无效、组合后路径为空时 panic。
@@ -272,7 +281,11 @@ func WithPrefix(prefix string, routes []Route) []Route {
 			panic("routes: " + err.Error())
 		}
 		out[i].Path = path
-		out[i].Parameters = withPathParameters(prefix, out[i].Parameters)
+		// Typed models declare their own prefix fields. Inferring extras would hide mismatches.
+		// 强类型模型自行声明前缀字段，自动补齐会掩盖不匹配。
+		if _, typed := out[i].Handler.(*modelHandler); !typed {
+			out[i].Parameters = withPathParameters(prefix, out[i].Parameters)
+		}
 	}
 	return out
 }
@@ -323,22 +336,20 @@ func buildExportRoutes(routes []Route) ([]exportRoute, error) {
 		if err != nil {
 			return nil, fmt.Errorf("routes: route[%d]: %w", i, err)
 		}
+		tags := slices.Clone(raw.Tags)
+		slices.Sort(tags)
 		exported = append(exported, exportRoute{
 			Method:  strings.ToUpper(strings.TrimSpace(raw.Method)),
 			Path:    path,
 			Summary: raw.Summary,
-			Tags:    append([]string(nil), raw.Tags...),
-			Auth:    effectiveAuth(raw.Auth),
+			Tags:    tags,
+			Auth:    cmp.Or(raw.Auth, AuthPublic),
 		})
 	}
+	slices.SortStableFunc(exported, func(a, b exportRoute) int {
+		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Method, b.Method))
+	})
 	return exported, nil
-}
-
-func effectiveAuth(auth AuthRequirement) AuthRequirement {
-	if auth == "" {
-		return AuthPublic
-	}
-	return auth
 }
 
 func cloneRoutes(routes []Route) []Route {

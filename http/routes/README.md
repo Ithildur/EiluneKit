@@ -4,7 +4,7 @@
 
 ## Usage
 
-Use `routes.Blueprint` to declare and compose endpoints, then pass the final route list to `routes.NewHandler`. `routes.Route` also accepts arbitrary `http.Handler` values. `routes.Mount` and `routes.Router` remain available for applications that manage an existing chi router or aggregate route slices directly.
+Use `routes.Blueprint` to declare and compose endpoints, then pass the final route list to `routes.NewHandler`. `routes.Route` also accepts arbitrary `http.Handler` values. Apply `routes.WithPrefix` to each route slice, append the results in order and use `routes.Mount` to register them on an existing chi router.
 
 `Blueprint` methods take `path`, `summary`, a handler function or method value, then route options.
 
@@ -85,53 +85,129 @@ Register application endpoints through Kit to apply these checks. Direct chi reg
 
 ## Blueprint
 
+`NewBlueprint()` infers request and response types from `func(context.Context, Req) (Resp, error)` for `Get`, `Post`, `Put`, `Patch`, `Delete` and `Handle`. Use `struct{}` for no input.
+
 ```go
-bearer, err := authhttp.RequireBearer(manager)
-if err != nil {
-	return err
+type renameRequest struct {
+	Tenant string `path:"tenant"`
+	ID     int64  `path:"id"`
+	Notify bool   `query:"notify" default:"true"`
+	Trace  string `header:"X-Trace,required"`
+	Name   string `json:"name"`
 }
 
-updater := routes.NewBlueprint(
-	routes.DefaultTags("updater"),
-	routes.DefaultAuth(routes.AuthRequired),
-	routes.DefaultMiddleware(bearer),
-)
-updater.Get(
-	"/remotes/{remoteID}",
-	"Get remote",
-	remote,
-	routes.OperationID("getRemote"),
-	routes.JSONResponse(http.StatusOK, "Remote", routes.SchemaOf[remoteResponse]("Remote")),
-	routes.Security(routes.SecurityRequirement{
-		{
-			Name:   "BearerAuth",
-			Type:   routes.SecurityHTTP,
-			Scheme: "bearer",
-		},
-	}),
-)
+type itemResponse struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
 
+func rename(ctx context.Context, req renameRequest) (itemResponse, error) {
+	return items.Rename(ctx, req.Tenant, req.ID, req.Name, req.Notify, req.Trace)
+}
+```
+
+```go
 api := routes.NewBlueprint()
-api.Include("/updater", updater)
-
-routeList := api.RoutesAt("/api")
-err = routes.Mount(r, "", routeList)
+api.Patch("/items/{id}", "Rename item", rename,
+	routes.OperationID("renameItem"),
+	routes.Use(middleware.LimitBody(1<<20)),
+)
+routeList := api.RoutesAt("/tenants/{tenant}")
+handler, err := routes.NewHandler(routeList, routes.HandlerOptions{})
 ```
 
-Handlers can accept up to 15 dynamic path values after `*http.Request`.
-Dynamic path names must be unique in the final mounted route.
+The application supplies `items`. A `PATCH /tenants/acme/items/42?notify=false` request with `X-Trace`, `Content-Type: application/json` and `{"name":"kit"}` passes `ID=42`, `Tenant="acme"` and `Notify=false` to the handler.
 
-Values come from `Request.PathValue` in final path order, including dynamic prefixes and `*`. Route middleware can override them with `Request.SetPathValue`, including an empty string.
+- The compiler checks the function signature. Registration parses tags and defaults and panics for non-struct requests, conflicting or missing sources, or unsupported parameter types. Only exported fields can declare input bindings. Give each exported field one source or skip it with `json:"-"`.
+- Registration checks JSON field names for conflicts in request and response structs, including nested structs. Types with a custom decoder skip this check so registration never calls application decoders. Exclude unexported embedded fields with `json:"-"`. A custom decoder on the request type requires a JSON-only model. For mixed inputs, put the decoder on a named body field.
+- Mounting matches `path` tags by name against the full path, including dynamic prefixes and `*`. Names must be unique. Field order does not matter and the 15-argument limit does not apply.
+- `path`, `query` and `header` accept strings, booleans, signed and unsigned decimal integers (except `uintptr`), finite floats and `uuid.UUID`. Query and header parameters accept a single value. Missing values use the zero value or `default`. Use `,required` to require presence and omit the default.
+- Header names must be valid HTTP tokens. `header:"Host"` reads `Request.Host`. Registration rejects `header` tags for the OpenAPI reserved names `Accept`, `Authorization` and `Content-Type`. Read these from `routes.HTTP(ctx).Request.Header` or in middleware.
+- JSON requests and responses must specify duration units. Registration rejects bare `time.Duration` values. Use an integer such as `TimeoutMS int64` or a type with custom JSON encoding or decoding.
+- Any `json` field requires a non-null `application/json` body. Field names are case-sensitive, unknown fields are ignored and omitted fields retain zero values. The body cannot overwrite other sources. Set a size limit with `LimitBody` as needed.
+- JSON-only requests decode directly into the request type. Parameter binding and mixed requests use reflection to assign fields by cached index. Invalid parameters or JSON return 400, exceeding a configured body limit returns 413 and unsupported media types return 415.
+
+Use `struct{}` for empty input or output. As a request type it skips parameter binding. As a response type it defaults to 204 with no body. Other results default to 200 JSON. OpenAPI reflects the same status and response body.
 
 ```go
-func remote(w http.ResponseWriter, r *http.Request, remoteID string) {
-	_ = remoteID
+type deleteRequest struct {
+	ID int64 `path:"id"`
+}
+
+func deleteItem(ctx context.Context, req deleteRequest) (struct{}, error) {
+	return struct{}{}, items.Delete(ctx, req.ID)
+}
+
+func logout(ctx context.Context, _ struct{}) (struct{}, error) {
+	return struct{}{}, sessions.Logout(ctx)
 }
 ```
 
-For handlers with extra string arguments, Blueprint fills missing named path parameter metadata with required string schemas. Use `routes.Parameters` to supply explicit schemas or descriptions; explicit entries are preserved and still validated by OpenAPI generation. Standard two-argument handlers and routes added through `Route.Handler` require explicit endpoint path parameter metadata. Wildcard routes remain unsupported by OpenAPI generation.
+```go
+api.Post("/items", "Create item", createItem, routes.Status(http.StatusCreated))
+api.Delete("/items/{id}", "Delete item", deleteItem)
+api.Post("/logout", "Log out", logout)
+```
 
-`Blueprint.Routes()` and `RoutesAt()` return owned `[]routes.Route` copies. Pass the same final route list to mounting and contract generation. Dynamic prefix parameters default to required string path parameters; explicit metadata takes precedence.
+Use `routes.Status` to override the default success status. For example, `routes.Status(http.StatusOK)` sends a `struct{}` result as the JSON object `{}` with status 200. HEAD uses the same JSON encoding and error handling as GET. The HTTP server omits the body. A handler returning 204 or 205 must return `struct{}`. Registration rejects a conflicting default response, a status outside 200–299 passed to `routes.Status`, or use of `routes.Status` on a legacy handler. Additional responses can describe middleware behavior independently of the handler result. A 204 or 205 declaration must never include a body.
+
+Use `routes.Error(status, code, message)` to set the HTTP status and public JSON fields for an application error.
+
+```go
+if errors.Is(err, ErrItemNotFound) {
+	return itemResponse{}, routes.Error(http.StatusNotFound, "item_not_found", "Item not found")
+}
+```
+
+Wrapping with `%w` preserves the status, `code` and `message` without exposing the wrapper's text. Ordinary errors, error statuses outside 400–599 and response encoding failures return 500 `internal_error`.
+
+Typed endpoints automatically declare `4XX` and `5XX` in OpenAPI using `response.ErrorResponse`. The `4XX` range covers the 404 above. To list it separately, add `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`. Specific statuses take precedence over ranges. Documentation options do not change runtime responses.
+
+For typed HEAD endpoints, OpenAPI keeps descriptions and headers but omits all response bodies, including explicitly declared ones.
+
+### HTTP request and response access
+
+Typed handlers can call `routes.HTTP(ctx)` directly. For example, an update can return 200 by default and switch to 201 when it creates an item.
+
+```go
+func putItem(ctx context.Context, req putRequest) (itemResponse, error) {
+	h := routes.HTTP(ctx)
+	item, created, err := items.Put(ctx, req, h.Request.Header.Get("If-Match"))
+	if err != nil {
+		return itemResponse{}, err
+	}
+	if created {
+		h.SetStatus(http.StatusCreated)
+		h.Header().Set("Location", h.Request.URL.Path)
+	}
+	return item, nil
+}
+```
+
+- `h.Request` is the request after middleware. Binding has already consumed any declared JSON body.
+- `h.Header()` returns pending response headers. They replace matching middleware headers on success, except that `Set-Cookie` values append. Call `h.SetCookie(cookie)` once per cookie.
+- `h.SetStatus(code)` overrides the success status for this request only. It panics for a non-2xx code or for 204 or 205 with a result other than `struct{}`. OpenAPI keeps the registered status. Document additional responses with `routes.JSONResponse` or `routes.EmptyResponse`.
+- A handler error or JSON encoding failure discards the pending headers, cookies and status while preserving headers already set by middleware.
+
+Pass the handler's `ctx` or a context derived from it. Access HTTP state synchronously during the handler call. Passing a context without this state panics. Middleware, raw `Route.Handler` values and legacy handlers use their HTTP arguments directly.
+
+### Native HTTP handlers
+
+For streaming or direct control of the response, register an `http.Handler` on the same blueprint.
+
+```go
+api.Add(routes.Route{
+	Method:  http.MethodGet,
+	Path:    "/events",
+	Handler: http.HandlerFunc(streamEvents),
+})
+```
+
+Read path parameters with `r.PathValue(name)`. Declare endpoint path parameters explicitly for OpenAPI. Wildcard routes are unsupported by OpenAPI generation.
+
+Handlers registered with `NewBlueprintLegacy()` can still receive up to 15 positional strings in final path order, including prefixes and `*`. Named parameters default to required strings unless overridden with `routes.Parameters`. Both builders support `Include`.
+
+`Blueprint.Routes()` and `RoutesAt()` return owned `[]routes.Route` copies. Pass the same final route list to mounting and contract generation. For HTTP handlers, dynamic prefix parameters default to required strings unless explicitly declared.
 
 Build and mount Blueprints at startup, then leave routes and middleware configuration unchanged while serving. The same Blueprint can be mounted under different prefixes with independent parameter bindings. Pass required values explicitly to asynchronous tasks; do not access chi's route context or keep using `ResponseWriter` after routing returns.
 
@@ -204,12 +280,28 @@ spec, err := openapi.Generate(routeList, openapi.Options{
 })
 ```
 
-Each generated operation requires an explicit, globally unique `OperationID` and at least one response. Blueprint infers default path parameter metadata for handlers with extra string arguments. Use route options for explicit parameter metadata, request bodies, response bodies, and security. Named `SchemaOf` values become stable components.
+Each operation requires an explicit, globally unique `OperationID` and at least one response. `Blueprint` infers parameters, JSON request bodies, success and error responses from tags and handler signatures. `default` only affects binding. Add security and other responses through route options. Named `SchemaOf` values become stable components.
 
-For application types whose custom JSON encoding differs from reflection, use `JSONSchemaAlias() any` to describe the wire type. For a quantity encoded as a decimal JSON string:
+Pointer types allow JSON `null`. A field such as `Name *string` can be required and still allow `null`. Use `omitempty` or `omitzero` to make the field optional. An explicit `jsonschema:"nullable"` also allows `null`. If `JSONSchemaProperty(name string) any` returns a non-nil value, its type determines the property schema, including nullability. For embedded fields, this method belongs to the struct that declares the field.
+
+Use `JSONSchemaAlias() any` to describe the encoded type, including when nested. For example, a quantity encoded as a decimal string can return `""`. The schema generator may handle `json:",embed"`, shadowed fields or nil embedded pointers differently from JSON v2. For a fixed set of fields, return a flat struct matching the JSON object.
 
 ```go
-func (ByteQuantity) JSONSchemaAlias() any { return "" }
+type Item struct {
+	Info Details `json:",embed"`
+	Name string  `json:"name"`
+}
+
+type Details struct {
+	ID int64 `json:"id"`
+}
+
+func (Item) JSONSchemaAlias() any {
+	return struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}{}
+}
 ```
 
 The method describes the schema type and does not change JSON encoding or perform runtime validation. Validate generated schemas against real encoded payloads, especially for custom marshalers.

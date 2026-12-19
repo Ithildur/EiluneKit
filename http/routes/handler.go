@@ -9,9 +9,9 @@ import (
 	"github.com/Ithildur/EiluneKit/internal/routepath"
 )
 
-// HandlerFunc is the set of handler signatures accepted by Blueprint methods.
+// HandlerFunc is the set of handler signatures accepted by BlueprintLegacy methods.
 // Up to 15 extra strings receive dynamic path values in final route order.
-// HandlerFunc 是 Blueprint 方法接受的 handler 签名集合。
+// HandlerFunc 是 BlueprintLegacy 方法接受的 handler 签名集合。
 // 最多 15 个额外 string 参数按最终路由顺序接收动态 path 值。
 type HandlerFunc interface {
 	~func(http.ResponseWriter, *http.Request) |
@@ -35,127 +35,18 @@ type HandlerFunc interface {
 // paramHandler is a declaration; binding creates an independent request handler.
 // paramHandler 是声明；绑定会创建独立的请求 handler。
 type paramHandler struct {
-	count int
-	bind  func([]string) http.HandlerFunc
+	fn reflect.Value
 }
 
 func newFuncHandler[H HandlerFunc](fn H) http.Handler {
-	v := reflect.ValueOf(fn)
-	if v.IsNil() {
+	if fn == nil {
 		panic("routes: nil handler function")
 	}
-	switch v.Type().NumIn() - 2 {
-	case 0:
-		f := convertFunc[func(http.ResponseWriter, *http.Request)](v)
-		return http.HandlerFunc(f)
-	case 1:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string)](v)
-		return &paramHandler{count: 1, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]))
-			}
-		}}
-	case 2:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string)](v)
-		return &paramHandler{count: 2, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]))
-			}
-		}}
-	case 3:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string)](v)
-		return &paramHandler{count: 3, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]))
-			}
-		}}
-	case 4:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string)](v)
-		return &paramHandler{count: 4, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]))
-			}
-		}}
-	case 5:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string)](v)
-		return &paramHandler{count: 5, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]))
-			}
-		}}
-	case 6:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 6, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]))
-			}
-		}}
-	case 7:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 7, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]))
-			}
-		}}
-	case 8:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 8, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]))
-			}
-		}}
-	case 9:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 9, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]))
-			}
-		}}
-	case 10:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 10, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]))
-			}
-		}}
-	case 11:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 11, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]))
-			}
-		}}
-	case 12:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 12, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]), r.PathValue(names[11]))
-			}
-		}}
-	case 13:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 13, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]), r.PathValue(names[11]), r.PathValue(names[12]))
-			}
-		}}
-	case 14:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 14, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]), r.PathValue(names[11]), r.PathValue(names[12]), r.PathValue(names[13]))
-			}
-		}}
-	case 15:
-		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string, string, string, string)](v)
-		return &paramHandler{count: 15, bind: func(names []string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]), r.PathValue(names[11]), r.PathValue(names[12]), r.PathValue(names[13]), r.PathValue(names[14]))
-			}
-		}}
-	default:
-		panic("routes: unsupported handler signature")
+	v := reflect.ValueOf(fn)
+	if v.Type().NumIn() == 2 {
+		return convertFunc[http.HandlerFunc](v)
 	}
+	return &paramHandler{fn: v}
 }
 
 // Normalize named function types once, before serving requests.
@@ -168,15 +59,94 @@ func (*paramHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "route path params are not bound", http.StatusInternalServerError)
 }
 
-func (h *paramHandler) bindPath(path string) (http.Handler, error) {
+func (h *paramHandler) bindPath(path string) (http.HandlerFunc, error) {
 	names := pathParamNames(path)
-	if len(names) != h.count {
-		return nil, fmt.Errorf("handler expects %d path params, route has %d", h.count, len(names))
+	count := h.fn.Type().NumIn() - 2
+	if len(names) != count {
+		return nil, fmt.Errorf("handler expects %d path params, route has %d", count, len(names))
 	}
-	if dup := duplicatePathParam(names); dup != "" {
-		return nil, fmt.Errorf("duplicate path param %q", dup)
+	if err := checkPathParams(names, nil); err != nil {
+		return nil, err
 	}
-	return h.bind(names), nil
+	switch count {
+	case 1:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]))
+		}, nil
+	case 2:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]))
+		}, nil
+	case 3:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]))
+		}, nil
+	case 4:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]))
+		}, nil
+	case 5:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]))
+		}, nil
+	case 6:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]))
+		}, nil
+	case 7:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]))
+		}, nil
+	case 8:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]))
+		}, nil
+	case 9:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]))
+		}, nil
+	case 10:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]))
+		}, nil
+	case 11:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]))
+		}, nil
+	case 12:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]), r.PathValue(names[11]))
+		}, nil
+	case 13:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]), r.PathValue(names[11]), r.PathValue(names[12]))
+		}, nil
+	case 14:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]), r.PathValue(names[11]), r.PathValue(names[12]), r.PathValue(names[13]))
+		}, nil
+	case 15:
+		f := convertFunc[func(http.ResponseWriter, *http.Request, string, string, string, string, string, string, string, string, string, string, string, string, string, string, string)](h.fn)
+		return func(w http.ResponseWriter, r *http.Request) {
+			f(w, r, r.PathValue(names[0]), r.PathValue(names[1]), r.PathValue(names[2]), r.PathValue(names[3]), r.PathValue(names[4]), r.PathValue(names[5]), r.PathValue(names[6]), r.PathValue(names[7]), r.PathValue(names[8]), r.PathValue(names[9]), r.PathValue(names[10]), r.PathValue(names[11]), r.PathValue(names[12]), r.PathValue(names[13]), r.PathValue(names[14]))
+		}, nil
+	default:
+		panic("routes: unsupported handler signature")
+	}
 }
 
 func isNilHandler(h http.Handler) bool {
@@ -185,7 +155,7 @@ func isNilHandler(h http.Handler) bool {
 	}
 	v := reflect.ValueOf(h)
 	switch v.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
 		return v.IsNil()
 	default:
 		return false
@@ -215,13 +185,18 @@ func pathParamNames(path string) []string {
 	return names
 }
 
-func duplicatePathParam(names []string) string {
-	seen := make(map[string]struct{}, len(names))
+func checkPathParams(names, required []string) error {
+	seen := make(map[string]bool, len(names))
 	for _, name := range names {
-		if _, ok := seen[name]; ok {
-			return name
+		if seen[name] {
+			return fmt.Errorf("duplicate path param %q", name)
 		}
-		seen[name] = struct{}{}
+		seen[name] = true
 	}
-	return ""
+	for _, name := range required {
+		if !seen[name] {
+			return fmt.Errorf("model path parameter %q is absent from the route", name)
+		}
+	}
+	return nil
 }

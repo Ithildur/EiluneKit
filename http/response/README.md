@@ -81,6 +81,6 @@ exports := routes.NewBlueprint(routes.DefaultMiddleware(
 exports.Post("/exports", "Create export", createExport)
 ```
 
-`createExport` is the application's endpoint. No registration with the response package is needed. A business handler can also call `quotaExceeded(w, r)` directly and return.
+`createExport` is the application’s typed endpoint. The rate limiter calls `quotaExceeded` before the endpoint runs.
 
 The [executable examples](example_test.go) exercise presets, a custom 401 response, and a new quota handler. Run them with `go test ./http/response -run Example -v`.

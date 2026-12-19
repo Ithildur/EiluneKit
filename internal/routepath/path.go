@@ -10,11 +10,15 @@ import (
 // Validate checks a route path. A lone slash denotes a trailing-slash endpoint.
 // Validate 检查路由路径；单独的斜线表示带尾斜线的端点。
 func Validate(path string) error {
+	return validate(path, "path")
+}
+
+func validate(path, kind string) error {
 	if strings.TrimSpace(path) != path {
-		return fmt.Errorf("route path %q must not contain surrounding whitespace", path)
+		return fmt.Errorf("route %s %q must not contain surrounding whitespace", kind, path)
 	}
 	if path != "" && (!strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//")) {
-		return fmt.Errorf("route path %q must start with a single slash, or be empty", path)
+		return fmt.Errorf("route %s %q must start with a single slash, or be empty", kind, path)
 	}
 	return nil
 }
@@ -22,11 +26,8 @@ func Validate(path string) error {
 // ValidatePrefix checks a route prefix. Empty means no prefix.
 // ValidatePrefix 检查路由前缀；空字符串表示不添加前缀。
 func ValidatePrefix(prefix string) error {
-	if strings.TrimSpace(prefix) != prefix {
-		return fmt.Errorf("route prefix %q must not contain surrounding whitespace", prefix)
-	}
-	if prefix != "" && (!strings.HasPrefix(prefix, "/") || strings.HasPrefix(prefix, "//")) {
-		return fmt.Errorf("route prefix %q must start with a single slash, or be empty", prefix)
+	if err := validate(prefix, "prefix"); err != nil {
+		return err
 	}
 	if strings.HasSuffix(prefix, "/") {
 		return fmt.Errorf("route prefix %q must not end with a slash; use an empty prefix for the root", prefix)

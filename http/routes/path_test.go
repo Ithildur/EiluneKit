@@ -32,7 +32,7 @@ func TestRejectsNoncanonicalPrefixes(t *testing.T) {
 		t.Run(prefix, func(t *testing.T) {
 			mustPanic(t, func() { routes.NewBlueprint().Include(prefix, routes.NewBlueprint()) })
 			mustPanic(t, func() { routes.NewBlueprint().RoutesAt(prefix) })
-			mustPanic(t, func() { routes.NewRouter().Include(prefix, nil) })
+			mustPanic(t, func() { routes.WithPrefix(prefix, nil) })
 			if err := routes.NewBlueprint().MountAt(chi.NewRouter(), prefix); err == nil {
 				t.Fatal("mount accepted invalid prefix")
 			}

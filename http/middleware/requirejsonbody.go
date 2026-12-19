@@ -3,29 +3,22 @@
 package middleware
 
 import (
-	"mime"
 	"net/http"
 
+	"github.com/Ithildur/EiluneKit/http/decoder"
 	"github.com/Ithildur/EiluneKit/http/response"
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
 // RequireJSONBody requires Content-Type: application/json for requests with a body.
-// Use routes.Use(RequireJSONBody) on routes that decode JSON.
+// Typed Blueprint endpoints with JSON fields already check the content type.
 // RequireJSONBody 要求带 body 的请求使用 Content-Type: application/json。
-// 对会解码 JSON 的路由使用 routes.Use(RequireJSONBody)。
-// Example / 示例:
-//
-//	r.Post("/login", "Login", loginHandler, routes.Use(middleware.RequireJSONBody))
+// 包含 JSON 字段的强类型 Blueprint 端点已检查媒体类型。
 func RequireJSONBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil && r.Body != http.NoBody && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
-			if ct := r.Header.Get("Content-Type"); ct != "application/json" {
-				mediaType, _, err := mime.ParseMediaType(ct)
-				if err != nil || mediaType != "application/json" {
-					response.WriteJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "content-type must be application/json")
-					return
-				}
-			}
+		if httproute.HasBody(r) && !decoder.IsJSON(r.Header.Get("Content-Type")) {
+			response.WriteJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "content-type must be application/json")
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

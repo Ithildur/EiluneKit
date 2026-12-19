@@ -63,12 +63,12 @@ func TestMountRejectsConflictingRoutes(t *testing.T) {
 
 func TestMountCannotOverwriteAuthentication(t *testing.T) {
 	mux := chi.NewRouter()
-	private := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired))
+	private := routes.NewBlueprintLegacy(routes.DefaultAuth(routes.AuthRequired))
 	private.Get("/account", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	if err := private.MountAt(mux, "/api"); err != nil {
 		t.Fatal(err)
 	}
-	public := routes.NewBlueprint()
+	public := routes.NewBlueprintLegacy()
 	public.Get("/account", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusAccepted) })
 	assertRouteConflict(t, mux, "/api", public.Routes(), "GET", "/api/account")
 	for _, authenticated := range []bool{false, true} {
@@ -121,7 +121,7 @@ func TestMountUsesEffectiveMethodRegistrations(t *testing.T) {
 	mux.Get("/users/{name}", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, "get/"+r.PathValue("name"))
 	})
-	api := routes.NewBlueprint()
+	api := routes.NewBlueprintLegacy()
 	api.Get("/users/{name}/posts", "", func(w http.ResponseWriter, r *http.Request, name string) {
 		_, _ = fmt.Fprint(w, "posts/"+name)
 	})
@@ -158,7 +158,7 @@ func TestMountUsesEffectiveSubrouterMethods(t *testing.T) {
 			mux.Get(test.overridden+"/*", func(w http.ResponseWriter, r *http.Request) {
 				_, _ = fmt.Fprint(w, "override/"+r.PathValue("name"))
 			})
-			api := routes.NewBlueprint()
+			api := routes.NewBlueprintLegacy()
 			api.Get(test.overridden, "", func(w http.ResponseWriter, r *http.Request, name string) {
 				_, _ = fmt.Fprint(w, "get/"+name)
 			})

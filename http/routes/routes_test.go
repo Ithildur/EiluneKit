@@ -14,7 +14,7 @@ import (
 )
 
 func TestBlueprintRoutesAtComposesPaths(t *testing.T) {
-	blueprint := routes.NewBlueprint()
+	blueprint := routes.NewBlueprintLegacy()
 	blueprint.Add(routes.Route{Path: "/users"})
 
 	for _, test := range []struct {
@@ -35,6 +35,12 @@ func TestBlueprintRoutesAtComposesPaths(t *testing.T) {
 	if len(params) != 1 || params[0].Name != "tenantID" || params[0].In != routes.ParameterPath || !params[0].Required {
 		t.Fatalf("unexpected dynamic prefix parameters: %#v", params)
 	}
+
+	id := routes.Parameter{Name: "id", In: routes.ParameterPath, Required: true, Schema: routes.SchemaOf[int64]("")}
+	blueprint.Get("/users/{id:[0-9]+}", "", func(http.ResponseWriter, *http.Request, string) {}, routes.Parameters(id))
+	if got := blueprint.RoutesAt("/api")[1].Parameters; len(got) != 1 || got[0] != id {
+		t.Fatalf("explicit path metadata changed: %#v", got)
+	}
 }
 
 func TestBlueprintComposition(t *testing.T) {
@@ -48,7 +54,7 @@ func TestBlueprintComposition(t *testing.T) {
 			})
 		}
 	}
-	child := routes.NewBlueprint(
+	child := routes.NewBlueprintLegacy(
 		routes.DefaultTags("admin"),
 		routes.DefaultAuth(routes.AuthRequired),
 		routes.DefaultMiddleware(trace("child")),
@@ -58,7 +64,7 @@ func TestBlueprintComposition(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}, routes.Tags("users"), routes.Use(trace("route")))
 	child.Get("/public", "", func(http.ResponseWriter, *http.Request) {}, routes.Auth(routes.AuthPublic))
-	parent := routes.NewBlueprint(routes.DefaultTags("api"), routes.DefaultMiddleware(trace("parent")))
+	parent := routes.NewBlueprintLegacy(routes.DefaultTags("api"), routes.DefaultMiddleware(trace("parent")))
 	parent.Include("/v1", child, routes.IncludeMiddleware(trace("include")))
 
 	got := parent.Routes()
@@ -81,11 +87,11 @@ func TestBlueprintComposition(t *testing.T) {
 }
 
 func TestMountUsesFinalPaths(t *testing.T) {
-	b := routes.NewBlueprint()
+	b := routes.NewBlueprintLegacy()
 	b.Get("", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusAccepted) })
 	b.Get("/", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	b.Get("/items/{id}", "", func(w http.ResponseWriter, r *http.Request, id string) { w.WriteHeader(http.StatusNoContent) })
-	for _, mount := range []string{"prefix", "expanded", "include", "router"} {
+	for _, mount := range []string{"prefix", "expanded", "include", "with-prefix"} {
 		t.Run(mount, func(t *testing.T) {
 			mux := chi.NewRouter()
 			var err error
@@ -95,13 +101,11 @@ func TestMountUsesFinalPaths(t *testing.T) {
 			case "expanded":
 				err = routes.Mount(mux, "", b.RoutesAt("/api"))
 			case "include":
-				parent := routes.NewBlueprint()
+				parent := routes.NewBlueprintLegacy()
 				parent.Include("/api", b)
 				err = parent.Mount(mux)
-			case "router":
-				parent := routes.NewRouter()
-				parent.Include("/api", b.Routes())
-				err = parent.Mount(mux, "")
+			case "with-prefix":
+				err = routes.Mount(mux, "", routes.WithPrefix("/api", b.Routes()))
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -138,11 +142,11 @@ func TestMountUsesFinalPaths(t *testing.T) {
 
 func TestMountRequiresExplicitRootPath(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	b := routes.NewBlueprint()
+	b := routes.NewBlueprintLegacy()
 	b.Get("", "", handler)
 	mustPanic(t, func() { b.RoutesAt("") })
-	mustPanic(t, func() { routes.NewBlueprint().Include("", b) })
-	mustPanic(t, func() { routes.NewRouter().Include("", b.Routes()) })
+	mustPanic(t, func() { routes.NewBlueprintLegacy().Include("", b) })
+	mustPanic(t, func() { routes.WithPrefix("", b.Routes()) })
 	if _, err := b.ExportJSON(); err == nil {
 		t.Fatal("JSON export accepted an empty final path")
 	}
@@ -166,12 +170,31 @@ func TestMountRequiresExplicitRootPath(t *testing.T) {
 	}
 }
 
+type cachedRoutes []routes.Route
+
+func (c cachedRoutes) RoutesAt(string) []routes.Route { return c }
+
 func TestBlueprintIncludeOwnsRoutes(t *testing.T) {
+	t.Run("cached child", func(t *testing.T) {
+		child := cachedRoutes{{Method: "GET", Path: "/", Auth: routes.AuthRequired, Handler: http.NotFoundHandler()}}
+		routes.NewBlueprint().Include("", child, routes.IncludeAuth(routes.AuthPublic))
+		parent := routes.NewBlueprint()
+		parent.Include("", child)
+		h, err := routes.NewHandler(parent.Routes(), routes.HandlerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("auth override leaked to the next include: %d", w.Code)
+		}
+	})
 	for _, auth := range []routes.AuthRequirement{routes.AuthPublic, routes.AuthOptional} {
 		t.Run(string(auth), func(t *testing.T) {
-			child := routes.NewBlueprint()
+			child := routes.NewBlueprintLegacy()
 			child.Get("/items", "", func(http.ResponseWriter, *http.Request) {}, routes.Tags("child"), routes.Auth(auth))
-			parent := routes.NewBlueprint(routes.DefaultTags("parent"))
+			parent := routes.NewBlueprintLegacy(routes.DefaultTags("parent"))
 			parent.Include("/first", child, routes.IncludeTags("included"), routes.IncludeAuth(routes.AuthRequired))
 			parent.Include("/second", child)
 			got := parent.Routes()

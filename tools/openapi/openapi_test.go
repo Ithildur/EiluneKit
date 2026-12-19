@@ -2,6 +2,7 @@ package openapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
@@ -30,9 +31,9 @@ func TestGeneratePreservesTrailingSlash(t *testing.T) {
 		{"", "getAPI"},
 		{"/", "getAPIRoot"},
 	} {
-		child.Get(route.path, "", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Operation", route.operation)
-			w.WriteHeader(http.StatusNoContent)
+		child.Get(route.path, "", func(ctx context.Context, _ struct{}) (struct{}, error) {
+			routes.HTTP(ctx).Header().Set("X-Operation", route.operation)
+			return struct{}{}, nil
 		},
 			routes.OperationID(route.operation), routes.EmptyResponse(http.StatusNoContent, "Success"))
 	}
@@ -80,25 +81,17 @@ func TestGenerateRejectsInvalidPaths(t *testing.T) {
 }
 
 func TestGenerateOpenAPI31Contract(t *testing.T) {
+	type request struct {
+		ID     int64               `path:"widgetID"`
+		Lookup bool                `query:"widgetID"`
+		Body   updateWidgetRequest `json:",embed"`
+	}
 	api := routes.NewBlueprint()
 	api.Put(
 		"/widgets/{widgetID:[0-9]+}",
 		"Update a widget",
-		func(http.ResponseWriter, *http.Request, string) {},
+		func(context.Context, request) (widgetResponse, error) { return widgetResponse{}, nil },
 		routes.OperationID("updateWidget"),
-		routes.Parameters(
-			routes.Parameter{
-				Name:     "widgetID",
-				In:       routes.ParameterPath,
-				Required: true,
-				Schema:   routes.SchemaOf[int64](""),
-			},
-			routes.Parameter{
-				Name:   "widgetID",
-				In:     routes.ParameterQuery,
-				Schema: routes.SchemaOf[bool](""),
-			},
-		),
 		routes.JSONBody(routes.SchemaOf[updateWidgetRequest]("UpdateWidgetRequest"), true),
 		routes.JSONResponse(http.StatusOK, "Updated widget", routes.SchemaOf[widgetResponse]("Widget")),
 		routes.EmptyResponse(http.StatusNoContent, "Widget was unchanged"),

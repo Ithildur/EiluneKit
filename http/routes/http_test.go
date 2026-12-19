@@ -32,7 +32,7 @@ func TestNewHandlerRequestBoundary(t *testing.T) {
 			})
 		}
 	}
-	api := routes.NewBlueprint(routes.DefaultMiddleware(trace("endpoint")))
+	api := routes.NewBlueprintLegacy(routes.DefaultMiddleware(trace("endpoint")))
 	api.Get("/items/{id}", "", func(w http.ResponseWriter, r *http.Request, id string) {
 		_, _ = io.WriteString(w, id)
 	})
@@ -183,7 +183,7 @@ func TestNewHandlerRequestBoundary(t *testing.T) {
 }
 
 func TestNewHandlerDefaultsAndSnapshot(t *testing.T) {
-	b := routes.NewBlueprint()
+	b := routes.NewBlueprintLegacy()
 	b.Get("/item", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	b.Get("/private", "", func(w http.ResponseWriter, r *http.Request) { t.Error("auth bypass") }, routes.Auth(routes.AuthRequired))
 	list := b.Routes()
@@ -239,7 +239,7 @@ func TestNewHandlerEmptyRoutes(t *testing.T) {
 
 func TestNewHandlerAllowUsesMatchingRoutes(t *testing.T) {
 	chi.RegisterMethod("PROPFIND")
-	b := routes.NewBlueprint()
+	b := routes.NewBlueprintLegacy()
 	endpoint := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }
 	b.Get("/items/{id}", "", endpoint)
 	b.Handle("PROPFIND", "/items/{id:[0-9]+}", "", endpoint)

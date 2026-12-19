@@ -2,6 +2,7 @@ package openapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"strconv"
@@ -79,7 +80,7 @@ func TestSchemaAliasPointerFields(t *testing.T) {
 		User account `json:"user"`
 	}
 	api := routes.NewBlueprint()
-	api.Get("/", "", func(http.ResponseWriter, *http.Request) {}, routes.OperationID("account"),
+	api.Get("/", "", func(context.Context, struct{}) (account, error) { return account{}, nil }, routes.OperationID("account"),
 		routes.JSONResponse(200, "User", routes.SchemaOf[account]("Account")),
 		routes.JSONResponse(201, "Envelope", routes.SchemaOf[envelope]("")),
 		routes.JSONResponse(202, "Direct", routes.SchemaOf[accountJSON]("Account")),

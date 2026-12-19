@@ -111,7 +111,7 @@ func (h *Handler) Routes() []routes.Route {
 	}
 	loginChain = append(loginChain, middleware.LimitBody(opts.MaxBodyBytes))
 
-	authRoutes := routes.NewBlueprint(
+	authRoutes := routes.NewBlueprintLegacy(
 		routes.DefaultTags("auth"),
 		routes.DefaultAuth(routes.AuthPublic),
 	)
@@ -183,7 +183,7 @@ func (h *Handler) Routes() []routes.Route {
 		logoutOpts...,
 	)
 
-	sessions := routes.NewBlueprint(
+	sessions := routes.NewBlueprintLegacy(
 		routes.DefaultAuth(routes.AuthRequired),
 		routes.DefaultMiddleware(h.bearer),
 	)

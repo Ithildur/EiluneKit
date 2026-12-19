@@ -103,7 +103,7 @@ func (h *Handler) Routes() []routes.Route {
 	if h == nil {
 		panic("rbac auth: handler is nil")
 	}
-	authRoutes := routes.NewBlueprint(
+	authRoutes := routes.NewBlueprintLegacy(
 		routes.DefaultTags("auth"),
 		routes.DefaultAuth(routes.AuthPublic),
 	)

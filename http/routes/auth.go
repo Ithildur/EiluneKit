@@ -29,13 +29,12 @@ func Authenticated(ctx context.Context) bool {
 }
 
 func requireAuthenticated(next, unauthorized http.Handler) http.Handler {
+	if unauthorized == nil {
+		unauthorized = response.Unauthorized()
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !Authenticated(r.Context()) {
-			if unauthorized != nil {
-				unauthorized.ServeHTTP(w, r)
-			} else {
-				response.WriteJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-			}
+			unauthorized.ServeHTTP(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)

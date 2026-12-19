@@ -81,6 +81,6 @@ exports := routes.NewBlueprint(routes.DefaultMiddleware(
 exports.Post("/exports", "Create export", createExport)
 ```
 
-`createExport` 是应用的端点函数，无须向 response 包注册新错误。业务 handler 也可以直接调用 `quotaExceeded(w, r)` 后返回。
+`createExport` 是应用的强类型端点函数。超过配额时，限流器直接调用 `quotaExceeded`，跳过端点。
 
 [可运行范例](example_test.go) 覆盖预设响应、自定义 401 和新增配额 handler。运行命令：`go test ./http/response -run Example -v`。

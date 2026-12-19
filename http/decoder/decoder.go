@@ -4,11 +4,22 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 )
 
 var ErrBodyTooLarge = errors.New("body too large")
 var ErrInvalidJSON = errors.New("invalid json")
+
+// IsJSON accepts application/json with optional media type parameters.
+// IsJSON 接受可带媒体类型参数的 application/json。
+func IsJSON(contentType string) bool {
+	if contentType == "application/json" {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mediaType == "application/json"
+}
 
 // JSONOptions configures DecodeJSONBodyWithOptions.
 // Zero value preserves DecodeJSONBody behavior.
