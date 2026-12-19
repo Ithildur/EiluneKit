@@ -3,6 +3,7 @@
 package appdir
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -45,10 +46,7 @@ type Options struct {
 //
 //	home, _ := appdir.DiscoverHome(appdir.Options{EnvVar: "APP_HOME", Markers: []string{"configs"}})
 func DiscoverHome(opts Options) (string, error) {
-	sources := opts.Sources
-	if sources == 0 {
-		sources = defaultSources
-	}
+	sources := cmp.Or(opts.Sources, defaultSources)
 	if sources&SourceEnvVar != 0 && strings.TrimSpace(opts.EnvVar) != "" {
 		if raw, ok := os.LookupEnv(opts.EnvVar); ok {
 			dir := strings.TrimSpace(raw)
@@ -115,25 +113,14 @@ func isHome(dir string, markers []string, requireDir bool) bool {
 		return true
 	}
 
-	for _, m := range markers {
-		if markerExists(dir, m, requireDir) {
+	for _, marker := range markers {
+		if marker == "" {
+			continue
+		}
+		entry, err := os.Stat(filepath.Join(dir, marker))
+		if err == nil && (!requireDir || entry.IsDir()) {
 			return true
 		}
 	}
 	return false
-}
-
-func markerExists(base, marker string, requireDir bool) bool {
-	if marker == "" {
-		return false
-	}
-	full := filepath.Join(base, marker)
-	info, err := os.Stat(full)
-	if err != nil {
-		return false
-	}
-	if !requireDir {
-		return true
-	}
-	return info.IsDir()
 }

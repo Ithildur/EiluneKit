@@ -52,16 +52,10 @@ func NewClient(cfg Config) (*redis.Client, error) {
 		DB:                    cfg.DB,
 		PoolSize:              cfg.PoolSize,
 		MinIdleConns:          cfg.MinIdleConns,
+		DialTimeout:           max(cfg.DialTimeout, 0),
+		ReadTimeout:           max(cfg.ReadTimeout, 0),
+		WriteTimeout:          max(cfg.WriteTimeout, 0),
 		TLSConfig:             cfg.TLSConfig,
-	}
-	if cfg.DialTimeout > 0 {
-		opts.DialTimeout = cfg.DialTimeout
-	}
-	if cfg.ReadTimeout > 0 {
-		opts.ReadTimeout = cfg.ReadTimeout
-	}
-	if cfg.WriteTimeout > 0 {
-		opts.WriteTimeout = cfg.WriteTimeout
 	}
 
 	return redis.NewClient(opts), nil

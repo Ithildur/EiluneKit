@@ -158,14 +158,11 @@ func newProvider(cfg Config) (*goose.Provider, error) {
 		return nil, fmt.Errorf("create migration locker: %w", err)
 	}
 
-	options := []goose.ProviderOption{
+	provider, err := goose.NewProvider(goose.DialectPostgres, cfg.DB, cfg.Migrations,
 		goose.WithSessionLocker(locker),
 		goose.WithDisableGlobalRegistry(true),
-	}
-	if len(cfg.GoMigrations) != 0 {
-		options = append(options, goose.WithGoMigrations(cfg.GoMigrations...))
-	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, cfg.DB, cfg.Migrations, options...)
+		goose.WithGoMigrations(cfg.GoMigrations...),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("create migration provider: %w", err)
 	}
@@ -183,14 +180,12 @@ func targetTotal(sources []*goose.Source, current, available, target int64) (int
 		return 0, fmt.Errorf("%w: target=%d available=%d", ErrTargetInvalid, target, available)
 	}
 
-	total := 0
-	for _, source := range sources {
+	for i, source := range sources {
 		if source.Version > target {
-			break
+			return i, nil
 		}
-		total++
 	}
-	return total, nil
+	return len(sources), nil
 }
 
 func versionError(kind error, current, target int64) error {

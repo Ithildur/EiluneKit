@@ -43,10 +43,8 @@ func Build(cfg Config) (string, error) {
 		u.User = url.User(cfg.User)
 	}
 
-	q := u.Query()
 	if cfg.SSLMode != "" {
-		q.Set("sslmode", cfg.SSLMode)
+		u.RawQuery = url.Values{"sslmode": {cfg.SSLMode}}.Encode()
 	}
-	u.RawQuery = q.Encode()
 	return u.String(), nil
 }

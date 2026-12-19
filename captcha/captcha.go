@@ -3,6 +3,7 @@
 package captcha
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -66,18 +67,16 @@ func newClient(endpoint, secret string, opts Options) (*Client, error) {
 	if opts.Timeout < 0 {
 		return nil, fmt.Errorf("%w: timeout must not be negative", ErrMisconfigured)
 	}
-	if opts.Timeout == 0 {
-		opts.Timeout = 5 * time.Second
-	}
-	httpClient := http.DefaultClient
-	if opts.HTTPClient != nil {
-		httpClient = opts.HTTPClient
-	}
-	owned := *httpClient
+	owned := *cmp.Or(opts.HTTPClient, http.DefaultClient)
 	// Redirects could forward the secret to a different endpoint.
 	// 重定向可能将 secret 转发至其他端点。
 	owned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{httpClient: &owned, endpoint: endpoint, secret: secret, timeout: opts.Timeout}, nil
+	return &Client{
+		httpClient: &owned,
+		endpoint:   endpoint,
+		secret:     secret,
+		timeout:    cmp.Or(opts.Timeout, 5*time.Second),
+	}, nil
 }
 
 // Verify consumes token and returns nil only when all verification checks pass.

@@ -4,6 +4,7 @@ package gorm
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -64,18 +65,14 @@ func Connect(ctx context.Context, cfg Config) (*gorm.DB, error) {
 		return nil, err
 	}
 
-	gormCfg := &gorm.Config{
-		DisableAutomaticPing: true,
-		Logger:               parameterizedLogger{logger.Default},
-	}
-	if cfg.Logger != nil {
-		gormCfg.Logger = cfg.Logger
+	if cfg.Logger == nil {
+		cfg.Logger = parameterizedLogger{logger.Default}
 	}
 
 	db, err := gorm.Open(postgres.New(postgres.Config{
 		DSN:                  dsn,
 		PreferSimpleProtocol: cfg.PreferSimpleProtocol,
-	}), gormCfg)
+	}), &gorm.Config{DisableAutomaticPing: true, Logger: cfg.Logger})
 	if err != nil {
 		return nil, fmt.Errorf("open gorm postgres: %w", err)
 	}
@@ -95,7 +92,7 @@ func Connect(ctx context.Context, cfg Config) (*gorm.DB, error) {
 		sqlDB.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 	}
 
-	if err := Ping(ctx, db); err != nil {
+	if err := ping(ctx, sqlDB); err != nil {
 		return nil, errors.Join(err, sqlDB.Close())
 	}
 
@@ -105,7 +102,7 @@ func Connect(ctx context.Context, cfg Config) (*gorm.DB, error) {
 // Ping checks connectivity through db.DB().
 // Ping 通过 db.DB() 检查连通性。
 func Ping(ctx context.Context, db *gorm.DB) error {
-	pingCtx := contextutil.Require(ctx)
+	ctx = contextutil.Require(ctx)
 	if db == nil {
 		return fmt.Errorf("gorm db is nil")
 	}
@@ -114,11 +111,14 @@ func Ping(ctx context.Context, db *gorm.DB) error {
 		return fmt.Errorf("extract sql.DB: %w", err)
 	}
 
-	if _, ok := pingCtx.Deadline(); !ok {
+	return ping(ctx, sqlDB)
+}
+
+func ping(ctx context.Context, db *sql.DB) error {
+	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		pingCtx, cancel = context.WithTimeout(pingCtx, defaultPingTimeout)
+		ctx, cancel = context.WithTimeout(ctx, defaultPingTimeout)
 		defer cancel()
 	}
-
-	return sqlDB.PingContext(pingCtx)
+	return db.PingContext(ctx)
 }

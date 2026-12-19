@@ -71,11 +71,7 @@ func MountSPA(router chi.Router, prefix string, relPath string, opts Options) (h
 		return nil, err
 	}
 
-	if prefix == "" || prefix == "/" {
-		router.Handle("/*", handler)
-		return handler, nil
-	}
-	router.Handle(prefix+"/*", http.StripPrefix(prefix, handler))
+	mount(router, prefix, handler)
 	return handler, nil
 }
 
@@ -89,14 +85,16 @@ func Mount(router chi.Router, prefix string, relPath string, opts Options) error
 		return err
 	}
 
-	fsys := os.DirFS(dir)
-	handler := http.FileServer(http.FS(fsys))
+	mount(router, prefix, http.FileServer(http.FS(os.DirFS(dir))))
+	return nil
+}
+
+func mount(router chi.Router, prefix string, handler http.Handler) {
 	if prefix == "" || prefix == "/" {
 		router.Handle("/*", handler)
-		return nil
+		return
 	}
 	router.Handle(prefix+"/*", http.StripPrefix(prefix, handler))
-	return nil
 }
 
 // ResolveDir returns the directory for relPath.
@@ -116,7 +114,7 @@ func ResolveSPADir(relPath string, opts Options) (string, error) {
 }
 
 func resolveDir(relPath string, requireIndex bool, opts Options) (string, error) {
-	normalized, relFSPath, err := cleanProjectPath(relPath)
+	normalized, err := cleanProjectPath(relPath)
 	if err != nil {
 		return "", err
 	}
@@ -138,53 +136,42 @@ func resolveDir(relPath string, requireIndex bool, opts Options) (string, error)
 		return "", fmt.Errorf("static: discover app home: %w", err)
 	}
 
+	required := normalized
+	if requireIndex {
+		required = path.Join(normalized, "index.html")
+	}
 	if err == nil {
 		candidates := []string{home}
 		if filepath.Base(home) != "web" {
 			candidates = append(candidates, filepath.Join(home, "web"))
 		}
+		wantDir := !requireIndex
 		for _, base := range candidates {
-			full := filepath.Join(base, relFSPath)
-			entry := full
-			wantDir := !requireIndex
-			if requireIndex {
-				entry = filepath.Join(full, "index.html")
-			}
+			entry := filepath.Join(base, filepath.FromSlash(required))
 			if info, err := os.Stat(entry); err == nil && info.IsDir() == wantDir {
-				return full, nil
+				return filepath.Join(base, filepath.FromSlash(normalized)), nil
 			}
 		}
 	}
 
-	req := normalized
-	if requireIndex {
-		req = path.Join(normalized, "index.html")
-	}
-	return "", fmt.Errorf("static: cannot find frontend assets in project path %q (required: %s)", normalized, req)
+	return "", fmt.Errorf("static: cannot find frontend assets in project path %q (required: %s)", normalized, required)
 }
 
-func cleanProjectPath(raw string) (string, string, error) {
+func cleanProjectPath(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", "", fmt.Errorf("%w: path is empty", ErrInvalidProjectPath)
+		return "", fmt.Errorf("%w: path is empty", ErrInvalidProjectPath)
 	}
-	if filepath.IsAbs(raw) || filepath.VolumeName(raw) != "" {
-		return "", "", fmt.Errorf("%w: %q must be relative to the project root", ErrInvalidProjectPath, raw)
-	}
-
 	normalized := strings.ReplaceAll(raw, "\\", "/")
-	if strings.HasPrefix(normalized, "/") {
-		return "", "", fmt.Errorf("%w: %q must be relative to the project root", ErrInvalidProjectPath, raw)
-	}
-	if path.Clean(normalized) != normalized {
-		return "", "", fmt.Errorf("%w: %q must be a clean project-relative path without '.' or '..'", ErrInvalidProjectPath, raw)
+	if filepath.IsAbs(raw) || filepath.VolumeName(raw) != "" || strings.HasPrefix(normalized, "/") {
+		return "", fmt.Errorf("%w: %q must be relative to the project root", ErrInvalidProjectPath, raw)
 	}
 
 	for part := range strings.SplitSeq(normalized, "/") {
 		if part == "" || part == "." || part == ".." {
-			return "", "", fmt.Errorf("%w: %q must be a clean project-relative path without '.' or '..'", ErrInvalidProjectPath, raw)
+			return "", fmt.Errorf("%w: %q must be a clean project-relative path without '.' or '..'", ErrInvalidProjectPath, raw)
 		}
 	}
 
-	return normalized, filepath.FromSlash(normalized), nil
+	return normalized, nil
 }
