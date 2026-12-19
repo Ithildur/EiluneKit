@@ -220,12 +220,6 @@ func (m *Manager) IssueSessionTokens(ctx context.Context, userID string, opts Is
 // ValidateAccessToken 校验 access token。
 // ok 表示 token 是否通过校验。
 func (m *Manager) ValidateAccessToken(ctx context.Context, tokenStr string) (Claims, bool, error) {
-	if err := m.requireConfigured(); err != nil {
-		return Claims{}, false, err
-	}
-	if strings.TrimSpace(tokenStr) == "" {
-		return Claims{}, false, nil
-	}
 	claims, _, ok, err := m.validateTokenWithClaims(ctx, TokenKindAccess, tokenStr)
 	return claims, ok, err
 }
@@ -235,12 +229,6 @@ func (m *Manager) ValidateAccessToken(ctx context.Context, tokenStr string) (Cla
 // ValidateRefreshToken 校验 refresh token。
 // ok 表示 token 是否通过校验。
 func (m *Manager) ValidateRefreshToken(ctx context.Context, tokenStr string) (Claims, bool, error) {
-	if err := m.requireConfigured(); err != nil {
-		return Claims{}, false, err
-	}
-	if strings.TrimSpace(tokenStr) == "" {
-		return Claims{}, false, nil
-	}
 	claims, _, ok, err := m.validateTokenWithClaims(ctx, TokenKindRefresh, tokenStr)
 	return claims, ok, err
 }
@@ -250,19 +238,29 @@ func (m *Manager) ValidateRefreshToken(ctx context.Context, tokenStr string) (Cl
 // RotateRefreshTokens 轮换 refresh token。
 // ok 表示旧 refresh token 是否通过校验。
 func (m *Manager) RotateRefreshTokens(ctx context.Context, oldRefresh string) (RefreshResult, bool, error) {
-	if err := m.requireConfigured(); err != nil {
-		return RefreshResult{}, false, err
-	}
-	if strings.TrimSpace(oldRefresh) == "" {
-		return RefreshResult{}, false, nil
-	}
+	return m.RotateRefreshTokensIf(ctx, oldRefresh, nil)
+}
 
+// RotateRefreshTokensIf calls allow once with the validated subject before rotation.
+// A nil allow skips the check. Rejection or error leaves the token unconsumed.
+// RotateRefreshTokensIf 在校验通过后、轮换前用令牌主体调用一次 allow。
+// allow 为 nil 时跳过该检查。拒绝或出错时不消耗令牌。
+func (m *Manager) RotateRefreshTokensIf(ctx context.Context, oldRefresh string, allow func(subject string) (bool, error)) (RefreshResult, bool, error) {
 	claims, session, ok, err := m.validateTokenWithClaims(ctx, TokenKindRefresh, oldRefresh)
-	if err != nil {
+	if err != nil || !ok {
 		return RefreshResult{}, false, err
 	}
-	if !ok {
-		return RefreshResult{}, false, nil
+	if allow != nil {
+		if accepted, err := allow(claims.Subject); err != nil || !accepted {
+			return RefreshResult{}, false, err
+		}
+		// The token and session can expire independently while allow loads the user.
+		// allow 加载用户期间，令牌和会话可能分别过期。
+		now := time.Now()
+		if (claims.ExpiresAt != nil && !claims.ExpiresAt.After(now)) ||
+			(!session.ExpiresAt.IsZero() && !session.ExpiresAt.After(now)) {
+			return RefreshResult{}, false, nil
+		}
 	}
 
 	access, accessExp, _, err := m.signToken(claims.Subject, TokenKindAccess, claims.SessionID, claims.Version, m.accessTTL)
@@ -426,18 +424,15 @@ func (m *Manager) signToken(userID, kind, sessionID string, version int64, ttl t
 }
 
 func (m *Manager) validateTokenWithClaims(ctx context.Context, expectedKind, tokenStr string) (Claims, authstore.SessionState, bool, error) {
+	if err := m.requireConfigured(); err != nil {
+		return Claims{}, authstore.SessionState{}, false, err
+	}
+	if strings.TrimSpace(tokenStr) == "" {
+		return Claims{}, authstore.SessionState{}, false, nil
+	}
 	ctx = contextutil.Require(ctx)
-	claims, ok := m.parseToken(tokenStr)
-	if !ok {
-		return Claims{}, authstore.SessionState{}, false, nil
-	}
-	if claims.Kind != expectedKind {
-		return Claims{}, authstore.SessionState{}, false, nil
-	}
-	if strings.TrimSpace(claims.SessionID) == "" {
-		return Claims{}, authstore.SessionState{}, false, nil
-	}
-	if claims.Version < 0 {
+	claims, ok := m.parseToken(expectedKind, tokenStr)
+	if !ok || strings.TrimSpace(claims.SessionID) == "" || claims.Version < 0 {
 		return Claims{}, authstore.SessionState{}, false, nil
 	}
 	session, ok, err := m.validateClaims(ctx, claims, expectedKind == TokenKindRefresh)
@@ -459,10 +454,7 @@ func (m *Manager) validateClaims(ctx context.Context, claims Claims, requireRefr
 	if err != nil {
 		return authstore.SessionState{}, false, storeError(err)
 	}
-	if !ok {
-		return authstore.SessionState{}, false, nil
-	}
-	if session.UserID != claims.Subject {
+	if !ok || session.UserID != claims.Subject {
 		return authstore.SessionState{}, false, nil
 	}
 	if requireRefreshMatch && session.RefreshID != claims.ID {
@@ -479,14 +471,14 @@ func (m *Manager) revokeSessionFromToken(ctx context.Context, expectedKind, toke
 		return err
 	}
 	ctx = contextutil.Require(ctx)
-	claims, ok := m.parseToken(tokenStr)
-	if !ok || claims.Kind != expectedKind {
+	claims, ok := m.parseToken(expectedKind, tokenStr)
+	if !ok {
 		return ErrUnauthorized
 	}
 	return storeError(m.store.RevokeSession(ctx, claims.SessionID))
 }
 
-func (m *Manager) parseToken(tokenStr string) (Claims, bool) {
+func (m *Manager) parseToken(expectedKind, tokenStr string) (Claims, bool) {
 	claims := Claims{}
 	parser := jwt.NewParser(
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
@@ -502,7 +494,7 @@ func (m *Manager) parseToken(tokenStr string) (Claims, bool) {
 	if err != nil {
 		return Claims{}, false
 	}
-	if claims.ID == "" || validateUserID(claims.Subject) != nil || claims.Kind == "" || claims.SessionID == "" {
+	if claims.ID == "" || validateUserID(claims.Subject) != nil || claims.Kind != expectedKind || claims.SessionID == "" {
 		return Claims{}, false
 	}
 	return claims, true

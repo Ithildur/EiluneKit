@@ -65,7 +65,8 @@ API token 会认证为 `auth.PrincipalKindAPIToken`，角色和 scope 来自 `AP
 
 - 登录凭据错误或用户禁用返回 `ok=false`。
 - 存储或密码校验器失败返回 `error`。
-- Refresh 会先校验 refresh token，重新加载当前用户，再轮换 refresh token。
+- Refresh 在轮换前校验令牌并重新加载当前用户。用户不存在或已禁用时返回 `ok=false`，查询失败时返回错误。两种情况均不消耗令牌。
+- 自定义 `TokenManager` 的 `RotateRefreshTokensIf` 必须在校验通过后同步调用一次 `allow(subject)`。拒绝或出错时直接返回，检查通过后复核有效期，并原子轮换匹配的活跃会话。
 - Logout 会吊销 refresh session。
 - API token 只生成一次、只返回一次明文，按 hash 加载，并且只在 service 接受后标记为已使用。
 - hook 可能并发调用，返回后不得继续持有 `context.Context`。

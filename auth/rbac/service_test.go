@@ -168,14 +168,26 @@ func TestRefreshDoesNotConsumeTokenWhenPrincipalLoadFails(t *testing.T) {
 	service := newTestService(t, users, rbac.ServiceOptions{})
 	tokens := loginTokens(t, service)
 
+	ctx := t.Context()
 	users.getErr = errors.New("store unavailable")
-	if _, _, err := service.Refresh(context.Background(), tokens.RefreshToken); err == nil {
-		t.Fatal("expected refresh to fail while loading current user")
+	if _, ok, err := service.Refresh(ctx, tokens.RefreshToken); ok || !errors.Is(err, users.getErr) {
+		t.Fatalf("load failure: ok=%v err=%v", ok, err)
 	}
 
 	users.getErr = nil
-	if _, ok, err := service.Refresh(context.Background(), tokens.RefreshToken); err != nil || !ok {
-		t.Fatalf("expected original refresh token to remain usable, ok=%v err=%v", ok, err)
+	user := users.byID["user-1"]
+	user.Disabled = true
+	users.byID[user.ID] = user
+	if _, ok, err := service.Refresh(ctx, tokens.RefreshToken); ok || err != nil {
+		t.Fatalf("disabled user: ok=%v err=%v", ok, err)
+	}
+
+	user.Disabled = false
+	user.Role = "viewer"
+	users.byID[user.ID] = user
+	result, ok, err := service.Refresh(ctx, tokens.RefreshToken)
+	if err != nil || !ok || result.Principal.Role != user.Role {
+		t.Fatalf("retry with updated user: role=%q ok=%v err=%v", result.Principal.Role, ok, err)
 	}
 }
 
@@ -347,6 +359,10 @@ func TestCreateAndValidateAPITokenUsesHashOnly(t *testing.T) {
 	}
 	if apiTokens.used != apiTokens.created.ID || apiTokens.usedAt.IsZero() {
 		t.Fatalf("expected accepted api token to be marked used, used=%q at=%v", apiTokens.used, apiTokens.usedAt)
+	}
+	bearer, ok, err := service.AuthenticateBearer(t.Context(), " "+created.Raw+" ")
+	if err != nil || !ok || bearer.Kind != authcore.PrincipalKindAPIToken || bearer.Subject != principal.Subject {
+		t.Fatalf("API token as bearer: %#v, accepted=%v err=%v", bearer, ok, err)
 	}
 }
 

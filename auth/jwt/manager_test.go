@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	authjwt "github.com/Ithildur/EiluneKit/auth/jwt"
@@ -12,6 +13,31 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 )
+
+func TestRefreshExpiresDuringSubjectCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// JWT expiry is truncated to seconds. The session remains valid for another 500 ms.
+		// JWT 过期时间截断到秒，此时会话仍有 500 毫秒有效期。
+		opts := authjwt.ManagerOptions{RefreshTTL: 1500 * time.Millisecond}
+		mgr, err := authjwt.NewWithOptions("0123456789abcdef0123456789abcdef", authstore.NewMemoryStore(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, token, _, err := mgr.IssueSessionTokens(t.Context(), "user-1", authjwt.IssueOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checked := false
+		_, ok, err := mgr.RotateRefreshTokensIf(t.Context(), token, func(subject string) (bool, error) {
+			checked = subject == "user-1"
+			time.Sleep(time.Second)
+			return true, nil
+		})
+		if err != nil || ok || !checked {
+			t.Fatalf("checked=%v rotated=%v error=%v", checked, ok, err)
+		}
+	})
+}
 
 func TestRotateRefreshTokensMemoryStoreSingleSuccess(t *testing.T) {
 	mgr, err := authjwt.New("0123456789abcdef0123456789abcdef", authstore.NewMemoryStore())

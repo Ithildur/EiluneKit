@@ -120,16 +120,8 @@ func normalizeAPITokenForStore(req CreateAPITokenRequest, prefix, hash string, n
 }
 
 func validAPIToken(token APIToken, now time.Time) bool {
-	if strings.TrimSpace(token.ID) == "" || strings.TrimSpace(token.Hash) == "" {
-		return false
-	}
-	if token.Disabled {
-		return false
-	}
-	if !token.ExpiresAt.IsZero() && !token.ExpiresAt.After(now) {
-		return false
-	}
-	return true
+	return !token.Disabled && strings.TrimSpace(token.ID) != "" &&
+		(token.ExpiresAt.IsZero() || token.ExpiresAt.After(now))
 }
 
 func publicAPIToken(token APIToken) APIToken {

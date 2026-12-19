@@ -8,7 +8,6 @@ import (
 	"time"
 
 	authcore "github.com/Ithildur/EiluneKit/auth"
-	authjwt "github.com/Ithildur/EiluneKit/auth/jwt"
 	"github.com/Ithildur/EiluneKit/auth/passkey"
 	"github.com/Ithildur/EiluneKit/contextutil"
 )
@@ -220,21 +219,13 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (RefreshResult, b
 	if refresh == "" {
 		return RefreshResult{}, false, ErrRefreshTokenRequired
 	}
-	claims, ok, err := s.tokens.ValidateRefreshToken(ctx, refresh)
-	if err != nil {
-		return RefreshResult{}, false, fmt.Errorf("validate refresh token: %w", err)
-	}
-	if !ok {
-		return RefreshResult{}, false, nil
-	}
-	principal, ok, err := s.principalForClaims(ctx, claims)
-	if err != nil {
-		return RefreshResult{}, false, err
-	}
-	if !ok {
-		return RefreshResult{}, false, nil
-	}
-	result, ok, err := s.tokens.RotateRefreshTokens(ctx, refresh)
+	var principal authcore.Principal
+	result, ok, err := s.tokens.RotateRefreshTokensIf(ctx, refresh, func(subject string) (bool, error) {
+		var accepted bool
+		var err error
+		principal, accepted, err = s.principalForSubject(ctx, subject)
+		return accepted, err
+	})
 	if err != nil {
 		return RefreshResult{}, false, fmt.Errorf("rotate refresh token: %w", err)
 	}
@@ -284,12 +275,12 @@ func (s *Service) AuthenticateBearer(ctx context.Context, token string) (authcor
 		return authcore.Principal{}, false, fmt.Errorf("validate access token: %w", err)
 	}
 	if ok {
-		return s.principalForClaims(ctx, claims)
+		return s.principalForSubject(ctx, claims.Subject)
 	}
 	if s.apiTokens == nil {
 		return authcore.Principal{}, false, nil
 	}
-	return s.ValidateAPIToken(ctx, token)
+	return s.validateAPIToken(ctx, token)
 }
 
 // ValidateAPIToken validates an opaque API token.
@@ -306,6 +297,10 @@ func (s *Service) ValidateAPIToken(ctx context.Context, raw string) (authcore.Pr
 	if raw == "" {
 		return authcore.Principal{}, false, ErrBearerTokenRequired
 	}
+	return s.validateAPIToken(ctx, raw)
+}
+
+func (s *Service) validateAPIToken(ctx context.Context, raw string) (authcore.Principal, bool, error) {
 	now := s.now()
 	hash := HashToken(raw)
 	token, ok, err := s.apiTokens.GetAPITokenByHash(ctx, hash)
@@ -378,8 +373,7 @@ func (s *Service) DeleteAPIToken(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
-func (s *Service) principalForClaims(ctx context.Context, claims authjwt.Claims) (authcore.Principal, bool, error) {
-	subject := claims.Subject
+func (s *Service) principalForSubject(ctx context.Context, subject string) (authcore.Principal, bool, error) {
 	if subject == "" || subject != strings.TrimSpace(subject) {
 		return authcore.Principal{}, false, nil
 	}
@@ -387,10 +381,7 @@ func (s *Service) principalForClaims(ctx context.Context, claims authjwt.Claims)
 	if err != nil {
 		return authcore.Principal{}, false, fmt.Errorf("load user: %w", err)
 	}
-	if !ok || user.Disabled {
-		return authcore.Principal{}, false, nil
-	}
-	if user.ID != subject {
+	if !ok || user.Disabled || user.ID != subject {
 		return authcore.Principal{}, false, nil
 	}
 	return user.Principal(), true, nil

@@ -4,6 +4,7 @@
 
 ### Breaking
 
+- Custom `rbac.TokenManager` implementations must provide `RotateRefreshTokensIf` in place of the separate `ValidateRefreshToken` and `RotateRefreshTokens` calls. Validate the token, call `allow(subject)` synchronously once, and rotate only on approval while the token remains valid. The built-in `jwt.Manager` supports both RBAC and the existing cookie API.
 - Custom `store.SessionStore` implementations must check session expiry, owner, user version and the previous refresh ID atomically in `RotateRefresh`. Redis now checks `expires_at` against server time during rotation, even if the key still exists. Keep application and Redis clocks synchronized.
 - `redissession.New` and `NewWithLimit` now return `(*Store, error)`. Handle construction errors for nil clients and clients without `ContextTimeoutEnabled`. Negative limits now return an error instead of panicking.
 - Use `auth.NewStaticPassword`, `auth.ValidateStaticPassword` and `auth.VerifyCredential` in place of the removed `auth/http` wrappers.

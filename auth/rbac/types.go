@@ -64,9 +64,10 @@ func (f PasswordVerifierFunc) VerifyPassword(ctx context.Context, user User, pas
 // TokenManager 提供用户 session token 操作。
 type TokenManager interface {
 	ValidateAccessToken(ctx context.Context, token string) (authjwt.Claims, bool, error)
-	ValidateRefreshToken(ctx context.Context, token string) (authjwt.Claims, bool, error)
 	IssueSessionTokens(ctx context.Context, userID string, opts authjwt.IssueOptions) (access string, accessExp time.Time, refresh string, refreshExp time.Time, err error)
-	RotateRefreshTokens(ctx context.Context, oldRefresh string) (authjwt.RefreshResult, bool, error)
+	// After validation, call allow synchronously once. Rotate only if it succeeds and the token is still valid.
+	// 校验通过后同步调用一次 allow。仅在检查通过且令牌仍有效时轮换。
+	RotateRefreshTokensIf(ctx context.Context, oldRefresh string, allow func(subject string) (bool, error)) (authjwt.RefreshResult, bool, error)
 	RevokeRefresh(ctx context.Context, refresh string) error
 }
 

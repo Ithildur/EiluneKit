@@ -65,7 +65,8 @@ API tokens authenticate to `auth.PrincipalKindAPIToken`. They carry their own ro
 
 - Login returns `ok=false` for invalid credentials and disabled users.
 - Store or verifier failures return `error`.
-- Refresh validates the refresh token, reloads the current user, then rotates the refresh token.
+- Refresh validates the token and reloads the current user before rotation. A missing or disabled user returns `ok=false`. A failed lookup returns an error. Neither consumes the token.
+- Custom `TokenManager` implementations must call `allow(subject)` synchronously once after validation in `RotateRefreshTokensIf`. Propagate rejection or error without rotating. On approval, recheck expiry and atomically rotate the matching active session.
 - Logout revokes the refresh session.
 - API tokens are generated once, returned as plaintext once, loaded by hash, and marked used only after the service accepts them.
 - Hooks may be called concurrently and must not retain `context.Context` after returning.
