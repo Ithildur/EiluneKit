@@ -9,6 +9,7 @@
 - `openapi.Generate` now rejects invalid request header parameter names on all routes, including manually constructed routes and `BlueprintLegacy` endpoints. Use valid HTTP tokens such as `X-Trace` in place of `X Trace`.
 - Typed endpoints reject input bindings on unexported fields, invalid HTTP header names and bare `time.Duration` in JSON requests or responses at registration, including values in embedded maps. Use an integer with explicit units or a custom JSON codec for durations.
 - Typed handlers returning `(struct{}, error)` now default to 204 without a body. Register them directly. To keep 200 with the JSON object `{}`, set `routes.Status(http.StatusOK)`.
+- `session.SetRefreshCookie`, `session.SetCSRFCookie` and `session.ClearCookie` now accept any writer with `Header() http.Header`, including `routes.HTTP(ctx)`. Direct calls with `http.ResponseWriter` still work. If a callback requires the old function signature, wrap the call in a function with that signature.
 - RBAC password login now requires `persistence`. Send `"persistent"` to keep the previous default or `"session"` for a session-only login. Omitting the field or sending an empty string returns `400 invalid_persistence`.
 - RBAC password login, passkey login and refresh responses no longer include `expires_at`. Read `access_expires_at` for the same timestamp. `refresh_expires_at` and the cookie-based `auth/http` responses are unchanged.
 - Custom `rbac.TokenManager` implementations must provide `RotateRefreshTokensIf` in place of the separate `ValidateRefreshToken` and `RotateRefreshTokens` calls. Validate the token, call `allow(subject)` synchronously once, and rotate only on approval while the token remains valid. The built-in `jwt.Manager` supports both RBAC and the existing cookie API.
@@ -25,6 +26,10 @@
 - Use `routes.Status` on typed Blueprint endpoints to set the success status for HTTP and OpenAPI. A handler that returns 204 or 205 requires a `struct{}` result. Routes can also document empty responses sent by middleware. HEAD uses the same JSON encoding and error handling as GET. The HTTP server omits the body.
 - Typed Blueprint handlers can return `routes.Error(status, code, message)` to send a 4xx or 5xx JSON response. Wrapping with `%w` preserves the public response.
 - Typed Blueprint endpoints automatically document `4XX` and `5XX` JSON errors in OpenAPI. Specific status codes take precedence. HEAD responses retain descriptions and headers and omit all response bodies.
+
+### Deprecated
+
+- `routes.NewBlueprintLegacy()` and `routes.BlueprintLegacy` remain available for positional path arguments. Use `routes.NewBlueprint()` with tagged request fields for new endpoints, or set `routes.Route.Handler` for direct HTTP access.
 
 ### Fixed
 

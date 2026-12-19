@@ -205,7 +205,7 @@ api.Add(routes.Route{
 
 Read path parameters with `r.PathValue(name)`. Declare endpoint path parameters explicitly for OpenAPI. Wildcard routes are unsupported by OpenAPI generation.
 
-Handlers registered with `NewBlueprintLegacy()` can still receive up to 15 positional strings in final path order, including prefixes and `*`. Named parameters default to required strings unless overridden with `routes.Parameters`. Both builders support `Include`.
+`NewBlueprintLegacy()` and `BlueprintLegacy` are deprecated. Existing handlers can still receive up to 15 positional strings in final path order, including prefixes and `*`. Named parameters default to required strings unless overridden with `routes.Parameters`. Both builders support `Include`.
 
 `Blueprint.Routes()` and `RoutesAt()` return owned `[]routes.Route` copies. Pass the same final route list to mounting and contract generation. For HTTP handlers, dynamic prefix parameters default to required strings unless explicitly declared.
 

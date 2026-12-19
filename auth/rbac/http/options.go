@@ -1,6 +1,7 @@
 package rbachttp
 
 import (
+	"cmp"
 	"net/netip"
 	"slices"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/Ithildur/EiluneKit/auth/passkey"
 	corerbac "github.com/Ithildur/EiluneKit/auth/rbac"
 	captchahttp "github.com/Ithildur/EiluneKit/captcha/http"
+	"github.com/Ithildur/EiluneKit/internal/authroute"
 )
 
 const defaultAuthBasePath = "/auth"
@@ -54,28 +56,19 @@ func DefaultOptions() Options {
 	}
 }
 
-func applyOptions(base, override Options) Options {
-	base.Passkeys = override.Passkeys
-	base.Captcha = override.Captcha
-	if override.BasePath != nil {
-		base.BasePath = new(*override.BasePath)
+func (opts Options) normalized() Options {
+	defaults := DefaultOptions()
+	opts.BasePath = new(*cmp.Or(opts.BasePath, defaults.BasePath))
+	if opts.MaxBodyBytes <= 0 {
+		opts.MaxBodyBytes = defaults.MaxBodyBytes
 	}
-	if override.MaxBodyBytes > 0 {
-		base.MaxBodyBytes = override.MaxBodyBytes
-	}
-	if len(override.TrustedProxies) > 0 {
-		base.TrustedProxies = append([]netip.Prefix(nil), override.TrustedProxies...)
-	}
-	if override.ClientIPHeaders != nil {
-		base.ClientIPHeaders = slices.Clone(override.ClientIPHeaders)
-	}
-	if override.RateLimit != nil {
-		base.RateLimit = new(*override.RateLimit)
-		base.RateLimit.TrustedProxies = slices.Clone(override.RateLimit.TrustedProxies)
-		base.RateLimit.ClientIPHeaders = slices.Clone(override.RateLimit.ClientIPHeaders)
-	}
-	if override.RolePolicy != nil {
-		base.RolePolicy = override.RolePolicy
-	}
-	return base
+	opts.TrustedProxies = slices.Clone(opts.TrustedProxies)
+	opts.ClientIPHeaders = slices.Clone(opts.ClientIPHeaders)
+
+	rate := *cmp.Or(opts.RateLimit, defaults.RateLimit)
+	rate.TrustedProxies, rate.ClientIPHeaders = authroute.RateLimitIP(
+		rate.TrustedProxies, rate.ClientIPHeaders, opts.TrustedProxies, opts.ClientIPHeaders,
+	)
+	opts.RateLimit = &rate
+	return opts
 }

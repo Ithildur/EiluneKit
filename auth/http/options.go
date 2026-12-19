@@ -12,6 +12,7 @@ import (
 	"github.com/Ithildur/EiluneKit/auth/passkey"
 	authsession "github.com/Ithildur/EiluneKit/auth/session"
 	captchahttp "github.com/Ithildur/EiluneKit/captcha/http"
+	"github.com/Ithildur/EiluneKit/internal/authroute"
 )
 
 const defaultMaxBodyBytes int64 = 1 << 20
@@ -99,65 +100,37 @@ func DefaultOptions() Options {
 	}
 }
 
-func applyOptions(base, override Options) Options {
-	base.Passkeys = override.Passkeys
-	base.Captcha = override.Captcha
-	if override.LoginAuthenticator != nil {
-		base.LoginAuthenticator = override.LoginAuthenticator
+func (opts Options) normalized() Options {
+	defaults := DefaultOptions()
+	opts.BasePath = new(*cmp.Or(opts.BasePath, defaults.BasePath))
+	if opts.MaxBodyBytes <= 0 {
+		opts.MaxBodyBytes = defaults.MaxBodyBytes
 	}
-	if override.BasePath != nil {
-		base.BasePath = new(*override.BasePath)
-	}
-	if strings.TrimSpace(override.RefreshCookiePath) != "" {
-		base.RefreshCookiePath = override.RefreshCookiePath
-	}
-	if strings.TrimSpace(override.CSRFCookiePath) != "" {
-		base.CSRFCookiePath = override.CSRFCookiePath
-	}
-	if strings.TrimSpace(override.RefreshCookieName) != "" {
-		base.RefreshCookieName = override.RefreshCookieName
-	}
-	if strings.TrimSpace(override.CSRFCookieName) != "" {
-		base.CSRFCookieName = override.CSRFCookieName
-	}
-	if strings.TrimSpace(override.CSRFHeaderName) != "" {
-		base.CSRFHeaderName = override.CSRFHeaderName
-	}
-	if override.CookieSameSite != 0 {
-		base.CookieSameSite = override.CookieSameSite
-	}
-	if len(override.TrustedProxies) > 0 {
-		base.TrustedProxies = append([]netip.Prefix(nil), override.TrustedProxies...)
-	}
-	if override.ClientIPHeaders != nil {
-		base.ClientIPHeaders = slices.Clone(override.ClientIPHeaders)
-	}
-	if override.MaxBodyBytes > 0 {
-		base.MaxBodyBytes = override.MaxBodyBytes
-	}
-	if override.RateLimit != nil {
-		base.RateLimit = new(*override.RateLimit)
-		base.RateLimit.TrustedProxies = slices.Clone(override.RateLimit.TrustedProxies)
-		base.RateLimit.ClientIPHeaders = slices.Clone(override.RateLimit.ClientIPHeaders)
-	}
-	if override.LoginLockout != nil {
-		base.LoginLockout = override.LoginLockout
-	}
-	if override.LoginLockoutKeyFunc != nil {
-		base.LoginLockoutKeyFunc = override.LoginLockoutKeyFunc
-	}
-	base.Events = override.Events
-	if override.Logger != nil {
-		base.Logger = override.Logger
-	}
+	opts.TrustedProxies = slices.Clone(opts.TrustedProxies)
+	opts.ClientIPHeaders = slices.Clone(opts.ClientIPHeaders)
 
-	if strings.TrimSpace(base.RefreshCookiePath) == "" {
-		base.RefreshCookiePath = cmp.Or(*base.BasePath, "/")
-	} else {
-		base.RefreshCookiePath = normalizePath(base.RefreshCookiePath)
+	rate := *cmp.Or(opts.RateLimit, defaults.RateLimit)
+	rate.TrustedProxies, rate.ClientIPHeaders = authroute.RateLimitIP(
+		rate.TrustedProxies, rate.ClientIPHeaders, opts.TrustedProxies, opts.ClientIPHeaders,
+	)
+	opts.RateLimit = &rate
+
+	if strings.TrimSpace(opts.RefreshCookieName) == "" {
+		opts.RefreshCookieName = defaults.RefreshCookieName
 	}
-	base.CSRFCookiePath = normalizePath(base.CSRFCookiePath)
-	return base
+	if strings.TrimSpace(opts.CSRFCookieName) == "" {
+		opts.CSRFCookieName = defaults.CSRFCookieName
+	}
+	if strings.TrimSpace(opts.CSRFHeaderName) == "" {
+		opts.CSRFHeaderName = defaults.CSRFHeaderName
+	}
+	if strings.TrimSpace(opts.RefreshCookiePath) == "" {
+		opts.RefreshCookiePath = cmp.Or(*opts.BasePath, "/")
+	} else {
+		opts.RefreshCookiePath = normalizePath(opts.RefreshCookiePath)
+	}
+	opts.CSRFCookiePath = normalizePath(opts.CSRFCookiePath)
+	return opts
 }
 
 func normalizePath(p string) string {

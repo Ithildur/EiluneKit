@@ -202,14 +202,14 @@ func TestLogin(t *testing.T) {
 		if payload["access_token"] != "access" {
 			t.Fatalf("expected access_token access, got %q", payload["access_token"])
 		}
-		if !hasCookie(rec.Result().Cookies(), authsession.DefaultRefreshCookieName) {
-			t.Fatalf("expected refresh cookie")
+		cookies := rec.Result().Cookies()
+		refresh := cookieByName(cookies, authsession.DefaultRefreshCookieName)
+		csrf := cookieByName(cookies, authsession.DefaultCSRFCookieName)
+		assertPersistentCookie(t, refresh)
+		assertPersistentCookie(t, csrf)
+		if !refresh.HttpOnly || csrf.HttpOnly {
+			t.Fatalf("unexpected HttpOnly flags: refresh=%t csrf=%t", refresh.HttpOnly, csrf.HttpOnly)
 		}
-		if !hasCookie(rec.Result().Cookies(), authsession.DefaultCSRFCookieName) {
-			t.Fatalf("expected csrf cookie")
-		}
-		assertPersistentCookie(t, cookieByName(rec.Result().Cookies(), authsession.DefaultRefreshCookieName))
-		assertPersistentCookie(t, cookieByName(rec.Result().Cookies(), authsession.DefaultCSRFCookieName))
 		if manager.issueLastOptions.SessionOnly {
 			t.Fatal("expected persistent login to keep session_only disabled")
 		}
@@ -541,7 +541,13 @@ func TestRoutesSupportDynamicExternalMountPrefix(t *testing.T) {
 	manager := authenticatedManager()
 	handler := mustNewHandler(t, manager, testOptions(stubAuthenticator("admin", "secret", "user-1")))
 	r := chi.NewRouter()
-	if err := routes.Mount(r, "/tenants/{tenantID}", handler.Routes()); err != nil {
+	list := routes.WithMiddleware(handler.Routes(), func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.SetPathValue("sid", "sid-override")
+			next.ServeHTTP(w, r)
+		})
+	})
+	if err := routes.Mount(r, "/tenants/{tenantID}", list); err != nil {
 		t.Fatalf("mount routes: %v", err)
 	}
 

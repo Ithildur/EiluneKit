@@ -1,5 +1,8 @@
 // Package session provides cookie helpers for auth flows.
+// Cookie writers only need Header() http.Header, as provided by
+// http.ResponseWriter and routes.HTTP(ctx).
 // Package session 提供认证流程的 cookie 辅助函数。
+// 写入 Cookie 只需要 Header() http.Header，可直接传入 http.ResponseWriter 或 routes.HTTP(ctx)。
 //
 // Usage (Double-submit CSRF) / 用法（双提交 CSRF）:
 //
@@ -41,31 +44,52 @@ type CookieTrustOptions struct {
 	TrustedProxies []netip.Prefix
 }
 
-// SetRefreshCookie writes the refresh token cookie.
-// SetRefreshCookie 写入 refresh token cookie。
-func SetRefreshCookie(w http.ResponseWriter, token string, exp time.Time, cfg CookieConfig) {
-	setCookie(w, token, exp, cfg, true)
+type cookieWriter interface {
+	Header() http.Header
 }
 
-// SetCSRFCookie writes the CSRF token cookie.
-// SetCSRFCookie 写入 CSRF token cookie。
-func SetCSRFCookie(w http.ResponseWriter, token string, exp time.Time, cfg CookieConfig) {
-	setCookie(w, token, exp, cfg, false)
+// SetRefreshCookie writes an HttpOnly refresh token cookie.
+// SetRefreshCookie 写入启用 HttpOnly 的刷新令牌 Cookie。
+func SetRefreshCookie(w cookieWriter, token string, exp time.Time, cfg CookieConfig) {
+	cfg.setTokenCookie(w, token, exp, true)
+}
+
+// SetCSRFCookie writes a CSRF token cookie readable by client scripts.
+// SetCSRFCookie 写入客户端脚本可读取的 CSRF 令牌 Cookie。
+func SetCSRFCookie(w cookieWriter, token string, exp time.Time, cfg CookieConfig) {
+	cfg.setTokenCookie(w, token, exp, false)
 }
 
 // ClearCookie removes a cookie.
 // ClearCookie 删除 cookie。
-func ClearCookie(w http.ResponseWriter, cfg CookieConfig) {
-	c := http.Cookie{
+func ClearCookie(w cookieWriter, cfg CookieConfig) {
+	c := cfg.cookie()
+	c.MaxAge = -1
+	writeCookie(w, c)
+}
+
+func (cfg CookieConfig) setTokenCookie(w cookieWriter, token string, exp time.Time, httpOnly bool) {
+	if w == nil {
+		return
+	}
+	c := cfg.cookie()
+	c.Value = token
+	c.HttpOnly = httpOnly
+	if !cfg.SessionOnly {
+		c.Expires = exp
+		c.MaxAge = max(int(time.Until(exp).Seconds()), 0)
+	}
+	writeCookie(w, c)
+}
+
+func (cfg CookieConfig) cookie() *http.Cookie {
+	return &http.Cookie{
 		Name:     cfg.Name,
 		Path:     cookiePath(cfg.Path),
 		Domain:   cfg.Domain,
-		MaxAge:   -1,
 		Secure:   cfg.Secure,
 		SameSite: cfg.SameSite,
-		HttpOnly: false,
 	}
-	http.SetCookie(w, &c)
 }
 
 // ReadCookie returns the cookie value.
@@ -86,14 +110,8 @@ func ReadCookie(r *http.Request, name string) string {
 // ValidateDoubleSubmit compares the CSRF cookie and header.
 // ValidateDoubleSubmit 比较 CSRF cookie 与 header。
 func ValidateDoubleSubmit(r *http.Request, cookieName, headerName string) bool {
-	if r == nil {
-		return false
-	}
 	cookie := ReadCookie(r, cookieName)
-	if cookie == "" {
-		return false
-	}
-	return strings.TrimSpace(r.Header.Get(headerName)) == cookie
+	return cookie != "" && strings.TrimSpace(r.Header.Get(headerName)) == cookie
 }
 
 // DefaultCookieConfig derives Secure and SameSite from r.
@@ -101,28 +119,16 @@ func ValidateDoubleSubmit(r *http.Request, cookieName, headerName string) bool {
 // DefaultCookieConfig 从 r 推导 Secure 与 SameSite。
 // TLS 总是可信；X-Forwarded-Proto 仅对 TrustedProxies 生效。
 func DefaultCookieConfig(r *http.Request, opts CookieTrustOptions) CookieConfig {
-	secure := false
-	if r != nil && r.TLS != nil {
-		secure = true
+	if r != nil && (r.TLS != nil || isForwardedHTTPS(r, opts.TrustedProxies)) {
+		return CookieConfig{Secure: true, SameSite: http.SameSiteNoneMode}
 	}
-	if !secure && r != nil {
-		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); strings.EqualFold(proto, "https") && isTrustedProxyPeer(r, opts.TrustedProxies) {
-			secure = true
-		}
-	}
-
-	sameSite := http.SameSiteLaxMode
-	if secure {
-		sameSite = http.SameSiteNoneMode
-	}
-
-	return CookieConfig{
-		Secure:   secure,
-		SameSite: sameSite,
-	}
+	return CookieConfig{SameSite: http.SameSiteLaxMode}
 }
 
-func isTrustedProxyPeer(r *http.Request, trusted []netip.Prefix) bool {
+func isForwardedHTTPS(r *http.Request, trusted []netip.Prefix) bool {
+	if len(trusted) == 0 || !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return false
+	}
 	ip, ok := clientip.FromRemote(r.RemoteAddr)
 	if !ok {
 		return false
@@ -135,24 +141,10 @@ func isTrustedProxyPeer(r *http.Request, trusted []netip.Prefix) bool {
 	return false
 }
 
-func setCookie(w http.ResponseWriter, token string, exp time.Time, cfg CookieConfig, httpOnly bool) {
-	if w == nil || cfg.Name == "" {
-		return
+func writeCookie(w cookieWriter, c *http.Cookie) {
+	if value := c.String(); value != "" {
+		w.Header().Add("Set-Cookie", value)
 	}
-	c := http.Cookie{
-		Name:     cfg.Name,
-		Value:    token,
-		Path:     cookiePath(cfg.Path),
-		Domain:   cfg.Domain,
-		Secure:   cfg.Secure,
-		SameSite: cfg.SameSite,
-		HttpOnly: httpOnly,
-	}
-	if !cfg.SessionOnly {
-		c.Expires = exp
-		c.MaxAge = max(int(time.Until(exp).Seconds()), 0)
-	}
-	http.SetCookie(w, &c)
 }
 
 func cookiePath(path string) string {

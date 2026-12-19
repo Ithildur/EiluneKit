@@ -4,10 +4,16 @@ import "net/http"
 
 // BlueprintLegacy registers net/http handlers with optional positional path values.
 // BlueprintLegacy 注册支持可选位置路径参数的 net/http 处理函数。
+//
+// Deprecated: Use Blueprint for typed endpoints or Route.Handler for direct HTTP access.
+// 已弃用。强类型端点使用 Blueprint，原生 HTTP 处理函数使用 Route.Handler。
 type BlueprintLegacy struct{ blueprint }
 
 // NewBlueprintLegacy returns a blueprint for HTTP handler functions.
 // NewBlueprintLegacy 创建用于 HTTP 处理函数的路由集合。
+//
+// Deprecated: Use NewBlueprint for typed endpoints or Route.Handler for direct HTTP access.
+// 已弃用。强类型端点使用 NewBlueprint，原生 HTTP 处理函数使用 Route.Handler。
 func NewBlueprintLegacy(opts ...BlueprintOption) *BlueprintLegacy {
 	return &BlueprintLegacy{newBlueprint(opts)}
 }

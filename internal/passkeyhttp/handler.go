@@ -3,6 +3,7 @@
 package passkeyhttp
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"errors"
 	"net/http"
@@ -10,8 +11,8 @@ import (
 	"github.com/Ithildur/EiluneKit/auth/passkey"
 	"github.com/Ithildur/EiluneKit/http/decoder"
 	"github.com/Ithildur/EiluneKit/http/middleware"
-	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/http/routes"
+	"github.com/Ithildur/EiluneKit/internal/authroute"
 	"github.com/go-chi/chi/v5"
 	"github.com/invopop/jsonschema"
 )
@@ -19,11 +20,12 @@ import (
 // Handler shares ceremony and management routes; adapters own session issuance.
 // Handler 共享流程与管理路由；适配器负责会话签发。
 type Handler struct {
-	Service      *passkey.Service
-	Authenticate routes.Middleware
-	UserID       func(*http.Request) (string, bool)
-	Login        func(http.ResponseWriter, *http.Request, string, []byte)
-	Failure      func(http.ResponseWriter, error)
+	Service                  *passkey.Service
+	Authenticate             routes.Middleware
+	AuthenticateRegistration func(context.Context, string) (context.Context, error)
+	UserID                   func(context.Context) (string, bool)
+	Login                    func(context.Context, string, []byte) (any, error)
+	AuthFailure              func(error) (int, string, string)
 }
 
 type request struct {
@@ -48,175 +50,138 @@ type listResponse struct {
 // Routes builds relative routes with body limits and the adapter's rate limiter.
 // Routes 构造相对路由，使用请求体限制及适配器的限流器。
 func (h Handler) Routes(maxBody int64, rate routes.Middleware) []routes.Route {
-	b := routes.NewBlueprintLegacy(routes.DefaultAuth(routes.AuthPublic))
+	b := routes.NewBlueprint(routes.DefaultAuth(routes.AuthPublic))
 	opts := []routes.RouteOption{
 		routes.OperationID("PasskeyCeremony"),
 		routes.Auth(routes.AuthOptional),
-		routes.Security(routes.SecurityRequirement{}, routes.SecurityRequirement{{Name: "BearerAuth", Type: routes.SecurityHTTP, Scheme: "bearer"}}),
+		routes.Security(routes.SecurityRequirement{}, authroute.Bearer()),
 		routes.JSONBody(routes.SchemaOf[request]("PasskeyRequest"), true),
 		routes.JSONResponse(http.StatusOK, "Begin: flow_id and options; register.finish: credential metadata; login.finish: the auth adapter's login response", routes.SchemaOf[any]("")),
 		routes.Use(middleware.LimitBody(maxBody), middleware.RequireJSONBody),
+		authroute.Errors(400, 401, 409, 413, 415, 429, 500, 503),
 	}
 	if rate != nil {
 		opts = append(opts, routes.Use(rate))
 	}
-	for _, status := range []int{400, 401, 409, 413, 415, 429, 500, 503} {
-		opts = append(opts, routes.JSONResponse(status, http.StatusText(status), routes.SchemaOf[response.ErrorResponse]("ErrorResponse")))
-	}
 	b.Post("/passkey", "Register or authenticate a passkey; registration requires a user bearer token", h.ceremony, opts...)
-	management := routes.NewBlueprintLegacy(routes.DefaultAuth(routes.AuthRequired), routes.DefaultMiddleware(h.Authenticate))
-	security := routes.Security(routes.SecurityRequirement{{Name: "BearerAuth", Type: routes.SecurityHTTP, Scheme: "bearer"}})
-	common := []routes.RouteOption{security}
-	for _, status := range []int{400, 401, 404, 413, 415, 500, 503} {
-		common = append(common, routes.JSONResponse(status, http.StatusText(status), routes.SchemaOf[response.ErrorResponse]("ErrorResponse")))
-	}
-	management.Get("", "List passkeys", h.list, appendCopy(common,
-		routes.OperationID("ListPasskeys"), routes.JSONResponse(200, "Credentials", routes.SchemaOf[listResponse]("PasskeyListResponse")))...)
-	item := []routes.RouteOption{routes.Parameters(routes.Parameter{Name: "id", In: routes.ParameterPath, Required: true, Schema: routes.SchemaOf[string]("")})}
-	management.Patch("/{id}", "Rename passkey", h.rename, appendCopy(common, append(item,
-		routes.OperationID("RenamePasskey"), routes.JSONBody(routes.SchemaOf[renameRequest]("PasskeyRenameRequest"), true),
-		routes.Use(middleware.LimitBody(maxBody), middleware.RequireJSONBody), routes.EmptyResponse(204, "Renamed"))...)...)
-	management.Delete("/{id}", "Delete passkey", h.delete, appendCopy(common, append(item,
-		routes.OperationID("DeletePasskey"), routes.EmptyResponse(204, "Deleted"))...)...)
+
+	management := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired), routes.DefaultMiddleware(h.Authenticate))
+	security := routes.Security(authroute.Bearer())
+	failures := authroute.Errors(400, 401, 404, 413, 415, 500, 503)
+	id := routes.Parameters(routes.Parameter{Name: "id", In: routes.ParameterPath, Required: true, Schema: routes.SchemaOf[string]("")})
+	management.Get("", "List passkeys", h.list, security, failures,
+		routes.OperationID("ListPasskeys"),
+		routes.JSONResponse(200, "Credentials", routes.SchemaOf[listResponse]("PasskeyListResponse")),
+	)
+	management.Patch("/{id}", "Rename passkey", h.rename, security, failures, id,
+		routes.OperationID("RenamePasskey"),
+		routes.JSONBody(routes.SchemaOf[renameRequest]("PasskeyRenameRequest"), true),
+		routes.Use(middleware.LimitBody(maxBody), middleware.RequireJSONBody),
+		routes.EmptyResponse(204, "Renamed"),
+	)
+	management.Delete("/{id}", "Delete passkey", h.delete, security, failures, id,
+		routes.OperationID("DeletePasskey"),
+		routes.EmptyResponse(204, "Deleted"),
+	)
 	b.Include("/passkeys", management)
 	return b.Routes()
 }
 
-func appendCopy(base []routes.RouteOption, more ...routes.RouteOption) []routes.RouteOption {
-	return append(append([]routes.RouteOption(nil), base...), more...)
-}
-
-func (h Handler) ceremony(w http.ResponseWriter, r *http.Request) {
+func (h Handler) ceremony(ctx context.Context, _ struct{}) (any, error) {
+	r := routes.HTTP(ctx).Request
 	defer r.Body.Close()
 	var req request
-	if !h.decode(w, r, &req) {
-		return
+	if err := authroute.Decode(r, &req, decoder.JSONOptions{DisallowUnknownFields: true}); err != nil {
+		return nil, err
 	}
+	var result any
+	var err error
 	switch req.Operation {
 	case "register.begin", "register.finish":
-		h.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			id, ok := h.user(w, r)
-			if !ok {
-				return
-			}
-			if req.Operation == "register.begin" {
-				result, err := h.Service.BeginRegistration(r.Context(), id)
-				if err != nil {
-					h.fail(w, err)
-					return
-				}
-				response.WriteJSON(w, 200, result)
-				return
-			}
-			result, err := h.Service.FinishRegistration(r.Context(), id, req.FlowID, req.Name, req.Credential)
-			if err != nil {
-				h.fail(w, err)
-				return
-			}
-			response.WriteJSON(w, 200, result)
-		})).ServeHTTP(w, r)
+		ctx, err = h.AuthenticateRegistration(ctx, r.Header.Get("Authorization"))
+		if err != nil {
+			return nil, routes.Error(h.AuthFailure(err))
+		}
+		id, ok := h.UserID(ctx)
+		if !ok {
+			return nil, userRequired()
+		}
+		if req.Operation == "register.begin" {
+			result, err = h.Service.BeginRegistration(ctx, id)
+		} else {
+			result, err = h.Service.FinishRegistration(ctx, id, req.FlowID, req.Name, req.Credential)
+		}
 	case "login.begin":
 		if req.Persistence != "session" && req.Persistence != "persistent" {
-			response.WriteJSONError(w, 400, "invalid_persistence", "persistence must be session or persistent")
-			return
+			return nil, routes.Error(400, "invalid_persistence", "persistence must be session or persistent")
 		}
-		result, err := h.Service.BeginLogin(r.Context(), req.Persistence == "session")
-		if err != nil {
-			h.fail(w, err)
-			return
-		}
-		response.WriteJSON(w, 200, result)
+		result, err = h.Service.BeginLogin(ctx, req.Persistence == "session")
 	case "login.finish":
-		h.Login(w, r, req.FlowID, req.Credential)
+		return h.Login(ctx, req.FlowID, req.Credential)
 	default:
-		response.WriteJSONError(w, 400, "invalid_operation", "unknown passkey operation")
+		return nil, routes.Error(400, "invalid_operation", "unknown passkey operation")
 	}
-}
-
-func (h Handler) user(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id, ok := h.UserID(r)
-	if !ok {
-		response.WriteJSONError(w, 401, "unauthorized", "user authentication required")
-	}
-	return id, ok
-}
-
-func (h Handler) list(w http.ResponseWriter, r *http.Request) {
-	id, ok := h.user(w, r)
-	if !ok {
-		return
-	}
-	items, err := h.Service.List(r.Context(), id)
 	if err != nil {
-		h.fail(w, err)
-		return
+		return nil, Failure(err, h.AuthFailure)
 	}
-	response.WriteJSON(w, 200, listResponse{Credentials: items})
+	return result, nil
 }
 
-func (h Handler) rename(w http.ResponseWriter, r *http.Request) {
-	defer r.Body.Close()
-	id, ok := h.user(w, r)
+func userRequired() error { return routes.Error(401, "unauthorized", "user authentication required") }
+
+func (h Handler) list(ctx context.Context, _ struct{}) (listResponse, error) {
+	id, ok := h.UserID(ctx)
 	if !ok {
-		return
+		return listResponse{}, userRequired()
+	}
+	items, err := h.Service.List(ctx, id)
+	if err != nil {
+		return listResponse{}, Failure(err, h.AuthFailure)
+	}
+	return listResponse{Credentials: items}, nil
+}
+
+func (h Handler) rename(ctx context.Context, _ struct{}) (struct{}, error) {
+	r := routes.HTTP(ctx).Request
+	defer r.Body.Close()
+	id, ok := h.UserID(ctx)
+	if !ok {
+		return struct{}{}, userRequired()
 	}
 	var req renameRequest
-	if !h.decode(w, r, &req) {
-		return
+	if err := authroute.Decode(r, &req, decoder.JSONOptions{DisallowUnknownFields: true}); err != nil {
+		return struct{}{}, err
 	}
-	if err := h.Service.Rename(r.Context(), id, chi.URLParam(r, "id"), req.Name); err != nil {
-		h.fail(w, err)
-		return
-	}
-	w.WriteHeader(204)
+	err := h.Service.Rename(ctx, id, chi.URLParam(r, "id"), req.Name)
+	return struct{}{}, Failure(err, h.AuthFailure)
 }
 
-func (h Handler) delete(w http.ResponseWriter, r *http.Request) {
-	id, ok := h.user(w, r)
+func (h Handler) delete(ctx context.Context, _ struct{}) (struct{}, error) {
+	id, ok := h.UserID(ctx)
 	if !ok {
-		return
+		return struct{}{}, userRequired()
 	}
-	if err := h.Service.Delete(r.Context(), id, chi.URLParam(r, "id")); err != nil {
-		h.fail(w, err)
-		return
-	}
-	w.WriteHeader(204)
+	err := h.Service.Delete(ctx, id, chi.URLParam(routes.HTTP(ctx).Request, "id"))
+	return struct{}{}, Failure(err, h.AuthFailure)
 }
 
-func (h Handler) decode(w http.ResponseWriter, r *http.Request, out any) bool {
-	if err := decoder.DecodeJSONBodyWithOptions(r, out, decoder.JSONOptions{DisallowUnknownFields: true}); err != nil {
-		if errors.Is(err, decoder.ErrBodyTooLarge) {
-			response.WriteJSONError(w, 413, "body_too_large", "request body too large")
-		} else {
-			response.WriteJSONError(w, 400, "invalid_json", "invalid json")
-		}
-		return false
-	}
-	return true
-}
-
-func (h Handler) fail(w http.ResponseWriter, err error) {
-	if !WriteError(w, err) {
-		h.Failure(w, err)
-	}
-}
-
-// WriteError writes known passkey errors; false leaves adapter errors to the caller.
-// WriteError 写出已知通行密钥错误；false 表示由调用方处理适配器错误。
-func WriteError(w http.ResponseWriter, err error) bool {
+// Failure maps passkey failures before delegating authentication errors to the adapter.
+// Failure 先映射通行密钥错误，其余认证错误交给适配器。
+func Failure(err error, fallback func(error) (int, string, string)) error {
 	switch {
+	case err == nil:
+		return nil
 	case errors.Is(err, passkey.ErrRejected):
-		response.WriteJSONError(w, 401, "unauthorized", "invalid credentials")
+		return routes.Error(401, "unauthorized", "invalid credentials")
 	case errors.Is(err, passkey.ErrNotFound):
-		response.WriteJSONError(w, 404, "passkey_not_found", "passkey not found")
+		return routes.Error(404, "passkey_not_found", "passkey not found")
 	case errors.Is(err, passkey.ErrConflict):
-		response.WriteJSONError(w, 409, "passkey_conflict", "passkey already exists")
+		return routes.Error(409, "passkey_conflict", "passkey already exists")
 	case errors.Is(err, passkey.ErrInvalidName):
-		response.WriteJSONError(w, 400, "invalid_name", passkey.ErrInvalidName.Error())
+		return routes.Error(400, "invalid_name", passkey.ErrInvalidName.Error())
 	case errors.Is(err, passkey.ErrCapacity):
-		response.WriteJSONError(w, 503, "passkey_unavailable", "passkey flow capacity reached")
+		return routes.Error(503, "passkey_unavailable", "passkey flow capacity reached")
 	default:
-		return false
+		return routes.Error(fallback(err))
 	}
-	return true
 }

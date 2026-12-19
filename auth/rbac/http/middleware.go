@@ -39,39 +39,13 @@ func NewMiddleware(auth Authenticator, roles corerbac.RolePolicy) Middleware {
 // RequireAuth requires any authenticated principal.
 // RequireAuth 要求任意已认证主体。
 func (m Middleware) RequireAuth() func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, req, ok := m.principal(w, r)
-			if !ok {
-				return
-			}
-			next.ServeHTTP(w, req)
-		})
-	}
+	return m.require(func(authcore.Principal) bool { return true })
 }
 
 // RequireRole requires a role allowed by the configured RolePolicy.
 // RequireRole 要求配置的 RolePolicy 允许该角色。
 func (m Middleware) RequireRole(role string) func(http.Handler) http.Handler {
-	required := strings.TrimSpace(role)
-	policy := m.rolePolicy()
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if required == "" {
-				writeAuthMisconfigured(w)
-				return
-			}
-			p, req, ok := m.principal(w, r)
-			if !ok {
-				return
-			}
-			if !policy.Allows(p.Role, required) {
-				writeForbidden(w)
-				return
-			}
-			next.ServeHTTP(w, req)
-		})
-	}
+	return m.RequireAnyRole(role)
 }
 
 // RequireAnyRole requires at least one allowed role.
@@ -83,101 +57,90 @@ func (m Middleware) RequireAnyRole(roles ...string) func(http.Handler) http.Hand
 			required = append(required, role)
 		}
 	}
-	policy := m.rolePolicy()
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if len(required) == 0 {
-				writeAuthMisconfigured(w)
-				return
-			}
-			p, req, ok := m.principal(w, r)
-			if !ok {
-				return
-			}
-			for _, role := range required {
-				if policy.Allows(p.Role, role) {
-					next.ServeHTTP(w, req)
-					return
-				}
-			}
-			writeForbidden(w)
-		})
+	if len(required) == 0 {
+		return invalidRequirement
 	}
+	policy := m.rolePolicy()
+	return m.require(func(p authcore.Principal) bool {
+		for _, role := range required {
+			if policy.Allows(p.Role, role) {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // RequireScope requires a scope.
 // RequireScope 要求指定 scope。
 func (m Middleware) RequireScope(scope string) func(http.Handler) http.Handler {
-	required := strings.TrimSpace(scope)
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if required == "" {
-				writeAuthMisconfigured(w)
-				return
-			}
-			p, req, ok := m.principal(w, r)
-			if !ok {
-				return
-			}
-			if !p.HasScope(required) {
-				writeForbidden(w)
-				return
-			}
-			next.ServeHTTP(w, req)
-		})
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return invalidRequirement
 	}
+	return m.require(func(p authcore.Principal) bool {
+		return p.HasScope(scope)
+	})
 }
 
 // RequireRoleAndScope requires both a role and a scope.
 // RequireRoleAndScope 同时要求角色与 scope。
 func (m Middleware) RequireRoleAndScope(role, scope string) func(http.Handler) http.Handler {
-	requiredRole := strings.TrimSpace(role)
-	requiredScope := strings.TrimSpace(scope)
+	role = strings.TrimSpace(role)
+	scope = strings.TrimSpace(scope)
+	if role == "" || scope == "" {
+		return invalidRequirement
+	}
 	policy := m.rolePolicy()
+	return m.require(func(p authcore.Principal) bool {
+		return policy.Allows(p.Role, role) && p.HasScope(scope)
+	})
+}
+
+func invalidRequirement(http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeAuthMisconfigured(w)
+	})
+}
+
+func (m Middleware) require(allowed func(authcore.Principal) bool) routes.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if requiredRole == "" || requiredScope == "" {
-				writeAuthMisconfigured(w)
+			p, ctx, err := m.principal(r.Context(), r.Header.Get("Authorization"))
+			if err != nil {
+				writeAuthFailure(w, err)
 				return
 			}
-			p, req, ok := m.principal(w, r)
-			if !ok {
-				return
-			}
-			if !policy.Allows(p.Role, requiredRole) || !p.HasScope(requiredScope) {
+			if !allowed(p) {
 				writeForbidden(w)
 				return
 			}
-			next.ServeHTTP(w, req)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
 
-func (m Middleware) principal(w http.ResponseWriter, r *http.Request) (authcore.Principal, *http.Request, bool) {
-	if p, ok := authcore.PrincipalFromContext(r.Context()); ok {
-		return p, r.WithContext(routes.WithAuthenticated(r.Context())), true
+var errMissingBearer = errors.New("missing or invalid bearer token")
+
+func (m Middleware) principal(ctx context.Context, header string) (authcore.Principal, context.Context, error) {
+	if p, ok := authcore.PrincipalFromContext(ctx); ok {
+		return p, routes.WithAuthenticated(ctx), nil
 	}
 	if m.Auth == nil {
-		writeAuthMisconfigured(w)
-		return authcore.Principal{}, nil, false
+		return authcore.Principal{}, nil, corerbac.ErrServiceMisconfigured
 	}
-	token, ok := parseBearerHeader(r.Header.Get("Authorization"))
+	token, ok := parseBearerHeader(header)
 	if !ok {
-		response.WriteJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
-		return authcore.Principal{}, nil, false
+		return authcore.Principal{}, nil, errMissingBearer
 	}
-	p, ok, err := m.Auth.AuthenticateBearer(r.Context(), token)
+	p, ok, err := m.Auth.AuthenticateBearer(ctx, token)
 	if err != nil {
-		writeAuthFailure(w, err)
-		return authcore.Principal{}, nil, false
+		return authcore.Principal{}, nil, err
 	}
 	if !ok {
-		response.WriteJSONError(w, http.StatusUnauthorized, "unauthorized", "token invalid or expired")
-		return authcore.Principal{}, nil, false
+		return authcore.Principal{}, nil, authjwt.ErrUnauthorized
 	}
-	ctx := authcore.WithPrincipal(r.Context(), p)
-	ctx = routes.WithAuthenticated(ctx)
-	return p, r.WithContext(ctx), true
+	return p, routes.WithAuthenticated(authcore.WithPrincipal(ctx, p)), nil
 }
 
 func (m Middleware) rolePolicy() corerbac.RolePolicy {
@@ -196,19 +159,26 @@ func parseBearerHeader(header string) (string, bool) {
 }
 
 func writeAuthFailure(w http.ResponseWriter, err error) {
+	status, code, message := authFailure(err)
+	response.WriteJSONError(w, status, code, message)
+}
+
+func authFailure(err error) (int, string, string) {
 	switch {
+	case errors.Is(err, errMissingBearer):
+		return http.StatusUnauthorized, "unauthorized", errMissingBearer.Error()
 	case errors.Is(err, corerbac.ErrLoginLocked), errors.Is(err, corerbac.ErrLockoutCapacity), errors.Is(err, authstore.ErrSessionLimitReached):
-		response.WriteJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid credentials")
+		return http.StatusUnauthorized, "unauthorized", "invalid credentials"
 	case errors.Is(err, authjwt.ErrStoreUnavailable):
-		response.WriteJSONError(w, http.StatusServiceUnavailable, "auth_unavailable", "auth is unavailable")
+		return http.StatusServiceUnavailable, "auth_unavailable", "auth is unavailable"
 	case errors.Is(err, authjwt.ErrUnauthorized):
-		response.WriteJSONError(w, http.StatusUnauthorized, "unauthorized", "token invalid or expired")
+		return http.StatusUnauthorized, "unauthorized", "token invalid or expired"
 	case errors.Is(err, corerbac.ErrEventFailed):
-		response.WriteJSONError(w, http.StatusInternalServerError, "auth_event_error", "auth event failed")
+		return http.StatusInternalServerError, "auth_event_error", "auth event failed"
 	case isAuthMisconfigured(err):
-		writeAuthMisconfigured(w)
+		return http.StatusInternalServerError, "auth_misconfigured", "auth is misconfigured"
 	default:
-		response.WriteJSONError(w, http.StatusInternalServerError, "auth_error", "auth failed")
+		return http.StatusInternalServerError, "auth_error", "auth failed"
 	}
 }
 

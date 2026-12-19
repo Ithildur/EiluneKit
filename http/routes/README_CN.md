@@ -205,7 +205,7 @@ api.Add(routes.Route{
 
 用 `r.PathValue(name)` 读取路径参数。生成 OpenAPI 时需显式声明端点路径参数，通配符路由暂不支持生成 OpenAPI。
 
-用 `NewBlueprintLegacy()` 注册的处理函数可按最终路径顺序接收最多 15 个字符串位置参数，包括前缀参数和 `*`。具名参数默认为必填字符串，可用 `routes.Parameters` 覆盖。两种蓝图均支持 `Include`。
+`NewBlueprintLegacy()` 和 `BlueprintLegacy` 已弃用。已有处理函数仍可按最终路径顺序接收最多 15 个字符串位置参数，包括前缀参数和 `*`。具名参数默认为必填字符串，可用 `routes.Parameters` 覆盖。两种蓝图均支持 `Include`。
 
 `Blueprint.Routes()` 和 `RoutesAt()` 返回拥有所有权的 `[]routes.Route` 副本。挂载和契约生成应使用同一组最终路由。原生 HTTP 处理函数的动态前缀参数默认为必填字符串，显式元数据优先。
 

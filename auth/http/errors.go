@@ -16,22 +16,25 @@ const errAuthEventCode = "auth_event_error"
 const errAuthEventMessage = "auth event failed"
 
 func writeAuthFailure(w stdhttp.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, authcore.ErrLoginLocked), errors.Is(err, authcore.ErrLockoutCapacity), errors.Is(err, authstore.ErrSessionLimitReached):
-		response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "invalid credentials")
-	case errors.Is(err, authjwt.ErrStoreUnavailable):
-		response.WriteJSONError(w, stdhttp.StatusServiceUnavailable, "auth_unavailable", "auth is unavailable")
-	case errors.Is(err, authjwt.ErrUnauthorized):
-		response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "token invalid or expired")
-	case isAuthMisconfigured(err):
-		writeAuthMisconfigured(w)
-	default:
-		response.WriteJSONError(w, stdhttp.StatusInternalServerError, errAuthErrorCode, errAuthErrorMessage)
-	}
+	status, code, message := authFailure(err)
+	response.WriteJSONError(w, status, code, message)
 }
 
-func writeAuthEventFailure(w stdhttp.ResponseWriter) {
-	response.WriteJSONError(w, stdhttp.StatusInternalServerError, errAuthEventCode, errAuthEventMessage)
+func authFailure(err error) (int, string, string) {
+	switch {
+	case errors.Is(err, errMissingBearer):
+		return stdhttp.StatusUnauthorized, "unauthorized", errMissingBearer.Error()
+	case errors.Is(err, authcore.ErrLoginLocked), errors.Is(err, authcore.ErrLockoutCapacity), errors.Is(err, authstore.ErrSessionLimitReached):
+		return stdhttp.StatusUnauthorized, "unauthorized", "invalid credentials"
+	case errors.Is(err, authjwt.ErrStoreUnavailable):
+		return stdhttp.StatusServiceUnavailable, "auth_unavailable", "auth is unavailable"
+	case errors.Is(err, authjwt.ErrUnauthorized):
+		return stdhttp.StatusUnauthorized, "unauthorized", "token invalid or expired"
+	case isAuthMisconfigured(err):
+		return stdhttp.StatusInternalServerError, errAuthMisconfiguredCode, errAuthMisconfiguredMessage
+	default:
+		return stdhttp.StatusInternalServerError, errAuthErrorCode, errAuthErrorMessage
+	}
 }
 
 func isAuthMisconfigured(err error) bool {

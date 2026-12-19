@@ -498,6 +498,9 @@ func TestHTTPAdapters(t *testing.T) {
 			if w := post(map[string]any{"operation": "register.begin"}, ""); w.Code != 401 {
 				t.Fatalf("unauthenticated binding: %d", w.Code)
 			}
+			if w := post(map[string]any{"operation": "register.begin", "unknown": true}, ""); w.Code != 400 {
+				t.Fatalf("expected strict decoding before registration auth, got %d", w.Code)
+			}
 			var begin passkey.Registration
 			decode(post(map[string]any{"operation": "register.begin"}, access), &begin)
 			a := newAuthenticator(t, algorithm)
@@ -570,6 +573,9 @@ func TestHTTPAdapters(t *testing.T) {
 					storage.failUsage = false
 					eventFailure = false
 				})
+			}
+			if w := call("PATCH", "/auth/passkeys/"+info.ID, map[string]string{"name": "Phone", "id": "other"}, access); w.Code != 400 {
+				t.Fatalf("unexpected rename field accepted: %d %s", w.Code, w.Body)
 			}
 			if w := call("PATCH", "/auth/passkeys/"+info.ID, map[string]string{"name": "Phone"}, access); w.Code != 204 {
 				t.Fatalf("rename: %d %s", w.Code, w.Body.String())

@@ -92,6 +92,35 @@ func TestMiddlewareExistingPrincipalMarksRoutesAuthenticated(t *testing.T) {
 	}
 }
 
+func TestMiddlewareRequirements(t *testing.T) {
+	m := rbachttp.NewMiddleware(bearerAuth{principal: authcore.Principal{
+		Role: "viewer", Scopes: []string{"vm:read"},
+	}}, nil)
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	for _, tc := range []struct {
+		name string
+		use  routes.Middleware
+		want int
+	}{
+		{"any role", m.RequireAnyRole("admin", " viewer "), http.StatusNoContent},
+		{"scope", m.RequireScope(" vm:read "), http.StatusNoContent},
+		{"missing scope", m.RequireRoleAndScope("viewer", "vm:write"), http.StatusForbidden},
+		{"missing role", m.RequireRoleAndScope("admin", "vm:read"), http.StatusForbidden},
+		{"empty roles", m.RequireAnyRole(" ", ""), http.StatusInternalServerError},
+		{"empty scope", m.RequireScope(" "), http.StatusInternalServerError},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer token")
+		rec := httptest.NewRecorder()
+		tc.use(next).ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+}
+
 func TestMiddlewareRolePolicyKeepsVMUserOutsideViewerHierarchy(t *testing.T) {
 	mw := rbachttp.NewMiddleware(bearerAuth{principal: authcore.Principal{
 		Subject: "user-1",

@@ -38,16 +38,7 @@ func RequireBearer(auth AccessTokenValidator) (func(stdhttp.Handler) stdhttp.Han
 		return nil, ErrAccessTokenValidatorMissing
 	}
 
-	return func(next stdhttp.Handler) stdhttp.Handler {
-		return stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-			req, ok := requestWithBearerClaims(w, r, auth, r.Header.Get("Authorization"))
-			if !ok {
-				return
-			}
-
-			next.ServeHTTP(w, req)
-		})
-	}, nil
+	return bearerMiddleware(auth, false), nil
 }
 
 // OptionalBearer returns middleware that attaches claims when a Bearer token is present.
@@ -59,44 +50,42 @@ func OptionalBearer(auth AccessTokenValidator) (func(stdhttp.Handler) stdhttp.Ha
 		return nil, ErrAccessTokenValidatorMissing
 	}
 
+	return bearerMiddleware(auth, true), nil
+}
+
+func bearerMiddleware(auth AccessTokenValidator, optional bool) routes.Middleware {
 	return func(next stdhttp.Handler) stdhttp.Handler {
 		return stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-			header := strings.TrimSpace(r.Header.Get("Authorization"))
-			if header == "" {
+			header := r.Header.Get("Authorization")
+			if optional && strings.TrimSpace(header) == "" {
 				next.ServeHTTP(w, r)
 				return
 			}
-
-			req, ok := requestWithBearerClaims(w, r, auth, header)
-			if !ok {
+			ctx, err := bearerContext(r.Context(), auth, header)
+			if err != nil {
+				writeAuthFailure(w, err)
 				return
 			}
-
-			next.ServeHTTP(w, req)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
-	}, nil
+	}
 }
 
-func requestWithBearerClaims(w stdhttp.ResponseWriter, r *stdhttp.Request, auth AccessTokenValidator, header string) (*stdhttp.Request, bool) {
+var errMissingBearer = errors.New("missing or invalid bearer token")
+
+func bearerContext(ctx context.Context, auth AccessTokenValidator, header string) (context.Context, error) {
 	token, ok := parseBearerHeader(header)
 	if !ok {
-		response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
-		return nil, false
+		return nil, errMissingBearer
 	}
-
-	claims, ok, err := auth.ValidateAccessToken(r.Context(), token)
-	switch {
-	case err != nil:
-		writeAuthFailure(w, err)
-		return nil, false
-	case !ok:
-		response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "token invalid or expired")
-		return nil, false
+	claims, ok, err := auth.ValidateAccessToken(ctx, token)
+	if err != nil {
+		return nil, err
 	}
-
-	ctx := authjwt.WithClaims(r.Context(), claims)
-	ctx = routes.WithAuthenticated(ctx)
-	return r.WithContext(ctx), true
+	if !ok {
+		return nil, authjwt.ErrUnauthorized
+	}
+	return routes.WithAuthenticated(authjwt.WithClaims(ctx, claims)), nil
 }
 
 // RequireAPIKey returns middleware that validates an API key from header.

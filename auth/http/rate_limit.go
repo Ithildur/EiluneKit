@@ -10,11 +10,6 @@ import (
 	"github.com/go-chi/httprate"
 )
 
-const (
-	defaultRateLimitRequests = 5
-	defaultRateLimitWindow   = time.Minute
-)
-
 // RateLimitOptions configures LoginRateLimit.
 // RateLimitOptions 配置 LoginRateLimit。
 type RateLimitOptions struct {
@@ -36,9 +31,8 @@ type RateLimitOptions struct {
 // DefaultRateLimitOptions 返回默认登录限流选项。
 func DefaultRateLimitOptions() RateLimitOptions {
 	return RateLimitOptions{
-		Disabled:       false,
-		Requests:       defaultRateLimitRequests,
-		Window:         defaultRateLimitWindow,
+		Requests:       5,
+		Window:         time.Minute,
 		IPv4PrefixBits: 24,
 		IPv6PrefixBits: 40,
 	}
@@ -49,26 +43,24 @@ func DefaultRateLimitOptions() RateLimitOptions {
 // LoginRateLimit 返回登录限流中间件。
 // 传入 nil 或 Disabled 时返回 nil。
 func LoginRateLimit(opts *RateLimitOptions) func(stdhttp.Handler) stdhttp.Handler {
-	if opts == nil {
+	if opts == nil || opts.Disabled {
 		return nil
 	}
 	effective := *opts
-	if effective.Disabled {
-		return nil
-	}
+	defaults := DefaultRateLimitOptions()
 	if effective.Requests <= 0 {
-		effective.Requests = defaultRateLimitRequests
+		effective.Requests = defaults.Requests
 	}
 	if effective.Window <= 0 {
-		effective.Window = defaultRateLimitWindow
-	}
-	if effective.IPv4PrefixBits <= 0 {
-		effective.IPv4PrefixBits = 24
-	}
-	if effective.IPv6PrefixBits <= 0 {
-		effective.IPv6PrefixBits = 40
+		effective.Window = defaults.Window
 	}
 	if effective.KeyFunc == nil {
+		if effective.IPv4PrefixBits <= 0 {
+			effective.IPv4PrefixBits = defaults.IPv4PrefixBits
+		}
+		if effective.IPv6PrefixBits <= 0 {
+			effective.IPv6PrefixBits = defaults.IPv6PrefixBits
+		}
 		effective.KeyFunc = middleware.RateLimitKeyByIP(
 			effective.IPv4PrefixBits,
 			effective.IPv6PrefixBits,
