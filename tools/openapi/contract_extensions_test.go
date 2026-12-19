@@ -11,6 +11,7 @@ import (
 	"github.com/Ithildur/EiluneKit/http/routes"
 	"github.com/Ithildur/EiluneKit/tools/openapi"
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/invopop/jsonschema"
 )
 
 type decimalQuantity uint64
@@ -32,6 +33,106 @@ func (quantity objectQuantity) MarshalJSON() ([]byte, error) {
 }
 
 func (objectQuantity) JSONSchemaAlias() any { return quantityObject{} }
+
+type accountJSON struct {
+	Name *string `json:"name"`
+	ID   string  `json:"id"`
+}
+
+type account struct {
+	Name string  `json:"name"`
+	ID   *string `json:"id"`
+}
+
+func (account) JSONSchemaAlias() any { return accountJSON{} }
+
+func (account) MarshalJSON() ([]byte, error) { return json.Marshal(accountJSON{ID: "42"}) }
+
+type accountMetadata struct {
+	Code *string `json:"code"`
+}
+
+type accountFields struct {
+	accountMetadata
+	User  *accountJSON `json:"user" jsonschema:"nullable"`
+	ID    *string      `json:"id"`
+	Data  *any         `json:"data" jsonschema:"nullable"`
+	Label string       `json:"label" jsonschema:"nullable"`
+}
+
+func (accountFields) JSONSchemaExtend(s *jsonschema.Schema) {
+	label, _ := s.Properties.Get("label")
+	label.Description = "Account label"
+	label.ReadOnly = true
+	label.MinLength = new(uint64(3))
+}
+
+func (accountFields) JSONSchemaProperty(name string) any {
+	if name == "id" || name == "code" {
+		return ""
+	}
+	return nil
+}
+
+func TestSchemaAliasPointerFields(t *testing.T) {
+	type envelope struct {
+		User account `json:"user"`
+	}
+	api := routes.NewBlueprint()
+	api.Get("/", "", func(http.ResponseWriter, *http.Request) {}, routes.OperationID("account"),
+		routes.JSONResponse(200, "User", routes.SchemaOf[account]("Account")),
+		routes.JSONResponse(201, "Envelope", routes.SchemaOf[envelope]("")),
+		routes.JSONResponse(202, "Direct", routes.SchemaOf[accountJSON]("Account")),
+		routes.JSONResponse(203, "Fields", routes.SchemaOf[accountFields]("")),
+	)
+	payload, err := openapi.Generate(api.Routes(), openapi.Options{Title: "Accounts", Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := openapi3.NewLoader().LoadFromData(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(account{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actual any
+	if err := json.Unmarshal(wire, &actual); err != nil {
+		t.Fatal(err)
+	}
+	responses := doc.Paths.Value("/").Get.Responses
+	for _, status := range []int{200, 201, 202} {
+		schema := responses.Status(status).Value.Content["application/json"].Schema.Value
+		if status == 201 {
+			schema = schema.Properties["user"].Value
+		}
+		if err := schema.VisitJSON(actual); err != nil {
+			t.Fatalf("%d: %v", status, err)
+		}
+		if schema.VisitJSON(map[string]any{"name": "Alice", "id": nil}) == nil {
+			t.Fatalf("%d: id accepts null", status)
+		}
+	}
+	fields := responses.Status(203).Value.Content["application/json"].Schema.Value.Properties
+	if user := fields["user"].Value; user.VisitJSON(nil) != nil || user.VisitJSON(actual) != nil {
+		t.Fatal("explicit nullable must accept null and the shared account schema")
+	}
+	if id := fields["id"].Value; id.VisitJSON(nil) == nil || id.VisitJSON("42") != nil {
+		t.Fatal("JSONSchemaProperty must override the pointer field type")
+	}
+	if fields["code"].Value.VisitJSON(nil) != nil {
+		t.Fatal("outer JSONSchemaProperty changed an embedded field")
+	}
+	if data := fields["data"].Value; data.VisitJSON(nil) != nil || data.VisitJSON("value") != nil {
+		t.Fatal("nullable data must accept null and non-null values")
+	}
+	label := fields["label"].Value
+	if label.Description != "Account label" || !label.ReadOnly || label.VisitJSON(nil) != nil ||
+		label.VisitJSON("kit") != nil || label.VisitJSON("x") == nil {
+		t.Fatal("nullable conversion lost JSONSchemaExtend metadata or constraints")
+	}
+}
 
 func TestGenerateSchemaAliases(t *testing.T) {
 	type envelope struct {

@@ -1,0 +1,100 @@
+package openapi
+
+import (
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/Ithildur/EiluneKit/internal/httproute"
+	"github.com/invopop/jsonschema"
+)
+
+type schemaAlias interface{ JSONSchemaAlias() any }
+type propertyAlias interface{ JSONSchemaProperty(string) any }
+
+// A schema alias describes the JSON value. A pointer to it can still encode as null.
+// Schema 别名描述 JSON 值，指向它的指针仍可编码为 null。
+func wireType(t reflect.Type) (reflect.Type, bool) {
+	nullable := false
+	for {
+		nullable = nullable || t.Kind() == reflect.Pointer
+		t = indirectType(t)
+		if !t.Implements(reflect.TypeFor[schemaAlias]()) {
+			return t, nullable
+		}
+		alias := reflect.Zero(t).Interface().(schemaAlias)
+		t = reflect.TypeOf(alias.JSONSchemaAlias())
+	}
+}
+
+func propertyType(f httproute.JSONField) reflect.Type {
+	if f.Owner.Implements(reflect.TypeFor[propertyAlias]()) {
+		alias := reflect.Zero(f.Owner).Interface().(propertyAlias)
+		if v := alias.JSONSchemaProperty(f.Name); v != nil {
+			return reflect.TypeOf(v)
+		}
+	}
+	return f.Type
+}
+
+// Normalize the reflector's nullable union in place and return its value schema.
+// JSONSchemaExtend may have added other constraints to the same node.
+// 原地转换生成器创建的 nullable 联合类型，返回其中的值 schema。
+// JSONSchemaExtend 可能在同一节点上添加了其他约束。
+func normalizeNullable(s *jsonschema.Schema, tag reflect.StructTag) *jsonschema.Schema {
+	if len(s.OneOf) != 2 || s.OneOf[1].Type != "null" ||
+		!slices.Contains(strings.Split(tag.Get("jsonschema"), ","), "nullable") {
+		return nil
+	}
+	if len(s.AnyOf) != 0 {
+		s.AllOf = append(s.AllOf, &jsonschema.Schema{AnyOf: s.AnyOf})
+	}
+	s.AnyOf, s.OneOf = s.OneOf, nil
+	return s.AnyOf[0]
+}
+
+// Restore null at each pointer use without changing shared definitions.
+// 仅在使用指针的位置允许 null，保持共享定义本身的约束。
+func applyPointerTypes(t reflect.Type, root *jsonschema.Schema) {
+	seen := make(map[*jsonschema.Schema]bool)
+	var visit func(reflect.Type, *jsonschema.Schema, reflect.StructTag) *jsonschema.Schema
+	visit = func(t reflect.Type, ref *jsonschema.Schema, tag reflect.StructTag) *jsonschema.Schema {
+		if ref == nil || ref == jsonschema.FalseSchema {
+			return ref
+		}
+		t, pointer := wireType(t)
+		s := ref
+		if value := normalizeNullable(ref, tag); value != nil {
+			s = value
+		} else if pointer {
+			ref = &jsonschema.Schema{AnyOf: []*jsonschema.Schema{ref, {Type: "null"}}}
+		}
+		if name, ok := strings.CutPrefix(s.Ref, "#/$defs/"); ok {
+			s = root.Definitions[name]
+		}
+		if s == nil || seen[s] {
+			return ref
+		}
+		seen[s] = true
+		switch t.Kind() {
+		case reflect.Array, reflect.Slice:
+			s.Items = visit(t.Elem(), s.Items, "")
+		case reflect.Map:
+			s.AdditionalProperties = visit(t.Elem(), s.AdditionalProperties, "")
+			for pattern, item := range s.PatternProperties {
+				s.PatternProperties[pattern] = visit(t.Elem(), item, "")
+			}
+		case reflect.Struct:
+			if s.Properties == nil {
+				return ref
+			}
+			for _, f := range httproute.JSONFields(t) {
+				if field, ok := s.Properties.Get(f.Name); ok {
+					s.Properties.Set(f.Name, visit(propertyType(f), field, f.Tag))
+				}
+			}
+		}
+		return ref
+	}
+	visit(t, root, "")
+}

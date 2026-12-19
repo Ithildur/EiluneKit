@@ -14,8 +14,10 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"uuid"
 
 	"github.com/Ithildur/EiluneKit/http/routes"
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 	"github.com/Ithildur/EiluneKit/internal/routepath"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -25,8 +27,6 @@ import (
 const version = "3.1.1"
 
 var responseStatusPattern = regexp.MustCompile(`^(?:[1-5][0-9]{2}|[1-5]XX|default)$`)
-
-var headerNamePattern = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 // Options configures OpenAPI document generation.
 // Title and Version are required.
@@ -82,16 +82,11 @@ type builder struct {
 	doc             *openapi3.T
 	componentNames  map[reflect.Type]string
 	componentTypes  map[string]reflect.Type
-	schemaCache     map[schemaKey]*openapi3.SchemaRef
+	schemaCache     map[routes.SchemaRef]*openapi3.SchemaRef
 	componentJSON   map[string]string
 	securitySchemes map[string]routes.SecurityScheme
 	operationIDs    map[string]struct{}
 	reflector       *jsonschema.Reflector
-}
-
-type schemaKey struct {
-	name   string
-	typeOf reflect.Type
 }
 
 func newBuilder(routeList []routes.Route) *builder {
@@ -99,7 +94,7 @@ func newBuilder(routeList []routes.Route) *builder {
 		routes:          routeList,
 		componentNames:  make(map[reflect.Type]string),
 		componentTypes:  make(map[string]reflect.Type),
-		schemaCache:     make(map[schemaKey]*openapi3.SchemaRef),
+		schemaCache:     make(map[routes.SchemaRef]*openapi3.SchemaRef),
 		componentJSON:   make(map[string]string),
 		securitySchemes: make(map[string]routes.SecurityScheme),
 		operationIDs:    make(map[string]struct{}),
@@ -107,6 +102,12 @@ func newBuilder(routeList []routes.Route) *builder {
 	b.reflector = &jsonschema.Reflector{
 		Anonymous: true,
 		Namer:     b.schemaName,
+		Mapper: func(t reflect.Type) *jsonschema.Schema {
+			if t == reflect.TypeFor[uuid.UUID]() {
+				return &jsonschema.Schema{Type: "string", Format: "uuid"}
+			}
+			return nil
+		},
 	}
 	return b
 }
@@ -205,7 +206,6 @@ func (b *builder) addRoute(index int, route routes.Route) error {
 func (b *builder) buildParameters(index int, route routes.Route, pathNames map[string]struct{}) (openapi3.Parameters, error) {
 	params := make(openapi3.Parameters, 0, len(route.Parameters))
 	seen := make(map[string]struct{}, len(route.Parameters))
-	pathParams := make(map[string]struct{}, len(pathNames))
 
 	for _, param := range route.Parameters {
 		name := strings.TrimSpace(param.Name)
@@ -216,18 +216,20 @@ func (b *builder) buildParameters(index int, route routes.Route, pathNames map[s
 			return nil, routeError(index, route, fmt.Errorf("parameter %q contains surrounding whitespace", param.Name))
 		}
 		in := string(param.In)
-		switch param.In {
-		case routes.ParameterPath, routes.ParameterQuery, routes.ParameterHeader, routes.ParameterCookie:
-		default:
-			return nil, routeError(index, route, fmt.Errorf("parameter %q has unsupported location %q", name, param.In))
-		}
 		keyName := name
-		if param.In == routes.ParameterHeader {
+		switch param.In {
+		case routes.ParameterPath, routes.ParameterQuery, routes.ParameterCookie:
+		case routes.ParameterHeader:
+			if !httproute.ValidHeaderName(name) {
+				return nil, routeError(index, route, fmt.Errorf("invalid header name %q", name))
+			}
 			keyName = strings.ToLower(name)
 			switch keyName {
 			case "accept", "content-type", "authorization":
 				return nil, routeError(index, route, fmt.Errorf("header parameter %q must use response content, request body content, or a security scheme", name))
 			}
+		default:
+			return nil, routeError(index, route, fmt.Errorf("parameter %q has unsupported location %q", name, param.In))
 		}
 		key := in + ":" + keyName
 		if _, exists := seen[key]; exists {
@@ -241,7 +243,7 @@ func (b *builder) buildParameters(index int, route routes.Route, pathNames map[s
 			if _, exists := pathNames[name]; !exists {
 				return nil, routeError(index, route, fmt.Errorf("path parameter %q is not present in the path", name))
 			}
-			pathParams[name] = struct{}{}
+			delete(pathNames, name)
 		}
 
 		schema, err := b.schema(param.Schema)
@@ -258,9 +260,7 @@ func (b *builder) buildParameters(index int, route routes.Route, pathNames map[s
 	}
 
 	for name := range pathNames {
-		if _, exists := pathParams[name]; !exists {
-			return nil, routeError(index, route, fmt.Errorf("path parameter %q has no parameter metadata", name))
-		}
+		return nil, routeError(index, route, fmt.Errorf("path parameter %q has no parameter metadata", name))
 	}
 	return params, nil
 }
@@ -320,7 +320,7 @@ func (b *builder) buildHeaders(headers map[string]routes.Header) (openapi3.Heade
 	out := make(openapi3.Headers, len(headers))
 	seen := make(map[string]bool, len(headers))
 	for _, name := range slices.Sorted(maps.Keys(headers)) {
-		if !headerNamePattern.MatchString(name) {
+		if !httproute.ValidHeaderName(name) {
 			return nil, fmt.Errorf("invalid response header name %q", name)
 		}
 		key := strings.ToLower(name)
@@ -464,12 +464,8 @@ func (b *builder) buildSecurity(index int, route routes.Route) (openapi3.Securit
 		requirements[i] = converted
 	}
 
-	auth := route.Auth
-	if auth == "" {
-		auth = routes.AuthPublic
-	}
-	switch auth {
-	case routes.AuthPublic:
+	switch route.Auth {
+	case "", routes.AuthPublic:
 		if hasSecured {
 			return nil, routeError(index, route, fmt.Errorf("public route must not require a security scheme"))
 		}
@@ -520,13 +516,10 @@ func normalizePath(raw string) (string, map[string]struct{}, error) {
 			if end < 0 {
 				return "", nil, fmt.Errorf("unclosed path parameter in %q", path)
 			}
-			rawParam := path[i+1 : end]
-			name, _, _ := strings.Cut(rawParam, ":")
-			trimmedName := strings.TrimSpace(name)
-			if name != trimmedName {
+			name, _, _ := strings.Cut(path[i+1:end], ":")
+			if name != strings.TrimSpace(name) {
 				return "", nil, fmt.Errorf("path parameter %q contains surrounding whitespace", name)
 			}
-			name = trimmedName
 			if name == "" {
 				return "", nil, fmt.Errorf("empty path parameter in %q", path)
 			}
@@ -567,13 +560,9 @@ func (b *builder) collectSchemaNames() error {
 				return routeError(i, route, fmt.Errorf("invalid schema name %q: %w", schema.Name, err))
 			}
 			typeOf := indirectType(schema.Type)
-			if existing, ok := b.componentTypes[schema.Name]; ok && existing != typeOf {
-				return routeError(i, route, fmt.Errorf("schema component %q refers to both %s and %s", schema.Name, existing, typeOf))
-			}
 			if existing, ok := b.componentNames[typeOf]; ok && existing != schema.Name {
 				return routeError(i, route, fmt.Errorf("type %s uses both schema names %q and %q", typeOf, existing, schema.Name))
 			}
-			b.componentTypes[schema.Name] = typeOf
 			b.componentNames[typeOf] = schema.Name
 		}
 	}
@@ -610,12 +599,11 @@ func routeSchemas(route routes.Route) []routes.SchemaRef {
 }
 
 func (b *builder) schema(ref routes.SchemaRef) (*openapi3.SchemaRef, error) {
-	key := schemaKey{name: ref.Name, typeOf: ref.Type}
-	if cached := b.schemaCache[key]; cached != nil {
+	if cached := b.schemaCache[ref]; cached != nil {
 		return cached, nil
 	}
 
-	reflected, err := b.reflectSchema(ref.Type)
+	reflected, nullable, err := b.reflectSchema(ref)
 	if err != nil {
 		return nil, err
 	}
@@ -659,17 +647,30 @@ func (b *builder) schema(ref routes.SchemaRef) (*openapi3.SchemaRef, error) {
 			schema = &openapi3.SchemaRef{Ref: target}
 		}
 	}
-	b.schemaCache[key] = schema
+	if nullable {
+		null := &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}}
+		schema = &openapi3.SchemaRef{Value: &openapi3.Schema{AnyOf: openapi3.SchemaRefs{schema, null}}}
+	}
+	b.schemaCache[ref] = schema
 	return schema, nil
 }
 
-func (b *builder) reflectSchema(typeOf reflect.Type) (schema *jsonschema.Schema, err error) {
+func (b *builder) reflectSchema(ref routes.SchemaRef) (schema *jsonschema.Schema, nullable bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("reflect type %s: %v", typeOf, recovered)
+			err = fmt.Errorf("reflect type %s: %v", ref.Type, recovered)
 		}
 	}()
-	return b.reflector.ReflectFromType(typeOf), nil
+	wire, nullable := wireType(ref.Type)
+	if ref.Name != "" {
+		if existing := b.componentTypes[ref.Name]; existing != nil && existing != wire {
+			return nil, false, fmt.Errorf("schema component %q refers to both %s and %s", ref.Name, existing, wire)
+		}
+		b.componentTypes[ref.Name] = wire
+	}
+	schema = b.reflector.ReflectFromType(wire)
+	applyPointerTypes(wire, schema)
+	return schema, nullable, nil
 }
 
 func (b *builder) addSchemaComponent(name string, schema *openapi3.SchemaRef) error {
@@ -701,7 +702,7 @@ func (b *builder) schemaName(typeOf reflect.Type) string {
 	if name == "" {
 		return ""
 	}
-	if pkg := pathpkg.Base(typeOf.PkgPath()); pkg != "." && pkg != "" {
+	if pkg := pathpkg.Base(typeOf.PkgPath()); pkg != "." {
 		name = pkg + "." + name
 	}
 	return sanitizeComponentName(name)

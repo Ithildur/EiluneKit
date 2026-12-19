@@ -4,6 +4,7 @@
 
 ### Breaking
 
+- `openapi.Generate` now rejects invalid request header parameter names on all routes, including manually constructed routes and `Blueprint` endpoints. Use valid HTTP tokens such as `X-Trace` in place of `X Trace`.
 - RBAC password login now requires `persistence`. Send `"persistent"` to keep the previous default or `"session"` for a session-only login. Omitting the field or sending an empty string returns `400 invalid_persistence`.
 - RBAC password login, passkey login and refresh responses no longer include `expires_at`. Read `access_expires_at` for the same timestamp. `refresh_expires_at` and the cookie-based `auth/http` responses are unchanged.
 - Custom `rbac.TokenManager` implementations must provide `RotateRefreshTokensIf` in place of the separate `ValidateRefreshToken` and `RotateRefreshTokens` calls. Validate the token, call `allow(subject)` synchronously once, and rotate only on approval while the token remains valid. The built-in `jwt.Manager` supports both RBAC and the existing cookie API.
@@ -12,6 +13,12 @@
 - Use `auth.NewStaticPassword`, `auth.ValidateStaticPassword` and `auth.VerifyCredential` in place of the removed `auth/http` wrappers.
 - Import `Lockout`, `MemoryLockout`, `MemoryLockoutOptions`, `NewMemoryLockout`, `LockedError`, `CapacityPolicy`, `AllowUntrackedKeys` and `RejectNewKeys` from `auth` instead of `auth/rbac`.
 - Replace `logging.String`, `Int`, `Int64`, `Bool`, `Float64`, `Time` and `Any` with the corresponding `log/slog` constructors.
+
+### Fixed
+
+- OpenAPI schemas now describe `uuid.UUID` as a string with format `uuid`, matching its text encoding.
+- OpenAPI 3.1 schemas allow `null` for pointers without making required fields optional or changing shared definitions. Explicit `jsonschema:"nullable"` uses `anyOf` and preserves constraints added by `JSONSchemaExtend()`. `JSONSchemaProperty()` applies to fields declared by its receiver.
+- OpenAPI uses the type returned by `JSONSchemaAlias()` for field nullability and component identity. The alias and its wire type can share a component name.
 
 ## v0.4.6 - 2026-11-22
 
