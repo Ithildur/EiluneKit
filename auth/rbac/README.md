@@ -12,7 +12,7 @@ It deliberately does not own user CRUD, password hashing policy, registration, i
 - `auth/jwt.Manager`: issue and validate access/refresh tokens backed by session state.
 - `auth/store/redissession`: shared Redis session storage for multi-instance deployments.
 - `auth/store.MemoryStore`: in-process session storage for development or one-process internal tools.
-- `Lockout`: `NewService` defaults to `NewMemoryLockout` for one process; pass a Redis or SQL-backed `Lockout` for multi-instance deployments.
+- `auth.Lockout`: `NewService` defaults to `auth.NewMemoryLockout` for one process; pass a Redis or SQL-backed `auth.Lockout` for multi-instance deployments.
 - `RolePolicy`: exact match by default; pass `RoleAllows` when roles form a hierarchy.
 - `APITokenStore`: persist only token hashes, not raw API tokens.
 - `Events`: write audit logs or trigger compensation hooks after auth lifecycle events.
@@ -32,18 +32,18 @@ authz, err := rbac.NewService(rbac.ServiceOptions{
 	}),
 	Tokens:    manager,
 	APITokens: apiTokens,
-	Lockout:   rbac.NewMemoryLockout(rbac.MemoryLockoutOptions{}),
+	Lockout:   auth.NewMemoryLockout(auth.MemoryLockoutOptions{}),
 })
 if err != nil {
 	return err
 }
 ```
 
-For multi-instance deployments, replace the default in-memory `Lockout` with a Redis or database-backed implementation so login failures are consistent across processes. `APITokenStore` should also be shared when API tokens are accepted by more than one process.
+For multi-instance deployments, replace the default in-memory `auth.Lockout` with a Redis or database-backed implementation so login failures are consistent across processes. `APITokenStore` should also be shared when API tokens are accepted by more than one process.
 
 Direct `Service.Login` callers must provide a non-empty `LoginRequest.LockoutKey`. The HTTP handler derives it from the client IP and a username hash.
 
-`MemoryLockoutOptions.CapacityPolicy` defaults to `AllowUntrackedKeys`, which allows verification of unknown keys even when failure storage is full. `RejectNewKeys` rejects unknown keys at capacity. Both retain all unexpired records; `RecordFailure` reports `ErrLockoutCapacity` if expiration cleanup cannot free space. Existing keys continue to update normally, and successful login clears its key. Invalid policy values panic at construction.
+`auth.MemoryLockoutOptions.CapacityPolicy` defaults to `auth.AllowUntrackedKeys`, which allows verification of unknown keys even when failure storage is full. `auth.RejectNewKeys` rejects unknown keys at capacity. Both retain all unexpired records; `RecordFailure` reports `ErrLockoutCapacity` if expiration cleanup cannot free space. Existing keys continue to update normally, and successful login clears its key. Invalid policy values panic at construction.
 
 Direct callers must apply independent request rate limits and avoid exposing `ErrLockoutCapacity` or `ErrLoginLocked` in public credential-error responses. The HTTP adapter provides both behaviors. Storage and event-hook errors remain errors; capacity rejection still emits a login-failure event.
 

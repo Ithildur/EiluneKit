@@ -31,7 +31,7 @@ authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
 		}
 
 		computedHash := hashPassword(password, user.Salt)
-		if !authhttp.VerifyCredential(user.PasswordHash, computedHash) {
+		if !auth.VerifyCredential(user.PasswordHash, computedHash) {
 			return "", false, nil
 		}
 		return user.ID, true, nil
@@ -53,7 +53,7 @@ if err := authHandler.Register(r); err != nil {
 For a fixed shared secret:
 
 ```go
-staticAuth, err := authhttp.NewStaticPassword("dashboard-admin", adminPassword)
+staticAuth, err := auth.NewStaticPassword("dashboard-admin", adminPassword)
 if err != nil {
 	return err
 }
@@ -67,7 +67,7 @@ if err != nil {
 ```
 
 ```go
-if err := authhttp.ValidateStaticPassword(adminPassword); err != nil {
+if err := auth.ValidateStaticPassword(adminPassword); err != nil {
 	return err
 }
 ```
@@ -184,6 +184,6 @@ By default, cookie `Secure` and `SameSite` are derived from the request: TLS alw
 
 - `NewHandler` requires both a `TokenManager` and `Options.LoginAuthenticator`.
 - `NewHandler` takes one `Options` struct; fields other than `LoginAuthenticator` fall back to defaults when left zero-valued.
-- `NewStaticPassword` requires a non-empty user ID without surrounding whitespace and a non-empty password. Custom login authenticators must return IDs with the same constraints.
-- `VerifyCredential` performs exact byte comparison and is suitable for pre-hashed or application-derived credentials.
+- `auth.NewStaticPassword` requires a non-empty user ID without surrounding whitespace and a non-empty password. Custom login authenticators must return IDs with the same constraints.
+- `auth.VerifyCredential` performs exact byte comparison and is suitable for pre-hashed or application-derived credentials.
 - Use `auth/rbac` and `auth/rbac/http` when the application needs multiple users, roles, or scopes.

@@ -31,7 +31,7 @@ authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
 		}
 
 		computedHash := hashPassword(password, user.Salt)
-		if !authhttp.VerifyCredential(user.PasswordHash, computedHash) {
+		if !auth.VerifyCredential(user.PasswordHash, computedHash) {
 			return "", false, nil
 		}
 		return user.ID, true, nil
@@ -53,7 +53,7 @@ if err := authHandler.Register(r); err != nil {
 固定共享口令：
 
 ```go
-staticAuth, err := authhttp.NewStaticPassword("dashboard-admin", adminPassword)
+staticAuth, err := auth.NewStaticPassword("dashboard-admin", adminPassword)
 if err != nil {
 	return err
 }
@@ -67,7 +67,7 @@ if err != nil {
 ```
 
 ```go
-if err := authhttp.ValidateStaticPassword(adminPassword); err != nil {
+if err := auth.ValidateStaticPassword(adminPassword); err != nil {
 	return err
 }
 ```
@@ -184,6 +184,6 @@ authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
 
 - `NewHandler` 需要 `TokenManager` 和 `Options.LoginAuthenticator`
 - `NewHandler` 接收一个 `Options` 结构体；除 `LoginAuthenticator` 外，其他字段为零值时都会回退到默认配置
-- `NewStaticPassword` 需要非空且不含首尾空白的 user ID，以及非空 password。自定义登录校验器返回的 ID 也必须满足相同约束。
-- `VerifyCredential` 使用精确字节比较，适合比较预先 hash 后或应用自行派生的凭据
+- `auth.NewStaticPassword` 需要非空且不含首尾空白的 user ID，以及非空 password。自定义登录校验器返回的 ID 也必须满足相同约束。
+- `auth.VerifyCredential` 使用精确字节比较，适合比较预先 hash 后或应用自行派生的凭据
 - 应用需要多用户、角色或 scope 时，使用 `auth/rbac` 和 `auth/rbac/http`

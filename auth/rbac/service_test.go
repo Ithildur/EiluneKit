@@ -181,7 +181,7 @@ func TestRefreshDoesNotConsumeTokenWhenPrincipalLoadFails(t *testing.T) {
 
 func TestLoginLockoutClearedAfterSuccess(t *testing.T) {
 	users := newUserStore(rbac.User{ID: "user-1", Username: "alice", Role: "admin"})
-	lockout := rbac.NewMemoryLockout(rbac.MemoryLockoutOptions{
+	lockout := authcore.NewMemoryLockout(authcore.MemoryLockoutOptions{
 		MaxFailures: 2,
 		Window:      time.Minute,
 		Lockout:     time.Minute,
@@ -213,7 +213,7 @@ func TestLoginLockoutClearedAfterSuccess(t *testing.T) {
 func TestLoginLockoutBlocksAfterFailures(t *testing.T) {
 	users := newUserStore(rbac.User{ID: "user-1", Username: "alice", Role: "admin"})
 	service := newTestService(t, users, rbac.ServiceOptions{
-		Lockout: rbac.NewMemoryLockout(rbac.MemoryLockoutOptions{
+		Lockout: authcore.NewMemoryLockout(authcore.MemoryLockoutOptions{
 			MaxFailures: 2,
 			Window:      time.Minute,
 			Lockout:     time.Minute,

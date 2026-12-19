@@ -58,7 +58,3 @@ var (
 	// ErrEventFailed 表示认证 hook 失败。
 	ErrEventFailed = errors.New("auth event failed")
 )
-
-// LockedError carries the lockout expiration for ErrLoginLocked.
-// LockedError 携带 ErrLoginLocked 的锁定过期时间。
-type LockedError = authcore.LockedError

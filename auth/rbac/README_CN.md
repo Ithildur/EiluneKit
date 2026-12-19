@@ -12,7 +12,7 @@
 - `auth/jwt.Manager`：签发并校验由 session 状态支撑的 access/refresh token。
 - `auth/store/redissession`：多实例部署使用的共享 Redis session 存储。
 - `auth/store.MemoryStore`：开发环境或单进程内部工具使用的进程内 session 存储。
-- `Lockout`：`NewService` 默认使用适合单进程的 `NewMemoryLockout`；多实例部署应传入 Redis 或 SQL 版 `Lockout`。
+- `auth.Lockout`：`NewService` 默认使用适合单进程的 `auth.NewMemoryLockout`；多实例部署应传入 Redis 或 SQL 版 `auth.Lockout`。
 - `RolePolicy`：默认精确匹配；角色有层级时传入 `RoleAllows`。
 - `APITokenStore`：只持久化 token hash，不保存原始 API token。
 - `Events`：写审计日志，或在认证生命周期事件后触发补偿 hook。
@@ -32,18 +32,18 @@ authz, err := rbac.NewService(rbac.ServiceOptions{
 	}),
 	Tokens:    manager,
 	APITokens: apiTokens,
-	Lockout:   rbac.NewMemoryLockout(rbac.MemoryLockoutOptions{}),
+	Lockout:   auth.NewMemoryLockout(auth.MemoryLockoutOptions{}),
 })
 if err != nil {
 	return err
 }
 ```
 
-多实例部署时，用 Redis 或数据库支撑的实现替换默认内存 `Lockout`，让登录失败次数在进程间保持一致。多个进程都接受 API token 时，`APITokenStore` 也应使用共享存储。
+多实例部署时，用 Redis 或数据库支撑的实现替换默认内存 `auth.Lockout`，让登录失败次数在进程间保持一致。多个进程都接受 API token 时，`APITokenStore` 也应使用共享存储。
 
 直接调用 `Service.Login` 时必须提供非空 `LoginRequest.LockoutKey`。HTTP handler 会从客户端 IP 和 username hash 推导。
 
-`MemoryLockoutOptions.CapacityPolicy` 默认为 `AllowUntrackedKeys`，在失败记录表满时仍允许未知 key 验密。`RejectNewKeys` 在容量满时拒绝未知 key。两者均保留所有未过期记录；清理过期记录后仍无法腾出空间时，`RecordFailure` 返回 `ErrLockoutCapacity`。已有 key 正常更新，登录成功后清除对应 key。无效策略值会在构造时 panic。
+`auth.MemoryLockoutOptions.CapacityPolicy` 默认为 `auth.AllowUntrackedKeys`，在失败记录表满时仍允许未知 key 验密。`auth.RejectNewKeys` 在容量满时拒绝未知 key。两者均保留所有未过期记录；清理过期记录后仍无法腾出空间时，`RecordFailure` 返回 `ErrLockoutCapacity`。已有 key 正常更新，登录成功后清除对应 key。无效策略值会在构造时 panic。
 
 直接调用方必须提供独立请求限流，且不应在公开凭据错误响应中暴露 `ErrLockoutCapacity` 或 `ErrLoginLocked`。HTTP 适配层已提供这两项行为。存储与事件 hook 错误仍作为错误处理；容量拒绝也会触发登录失败事件。
 

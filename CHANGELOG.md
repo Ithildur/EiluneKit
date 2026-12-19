@@ -4,6 +4,8 @@
 
 ### Breaking
 
+- Use `auth.NewStaticPassword`, `auth.ValidateStaticPassword` and `auth.VerifyCredential` in place of the removed `auth/http` wrappers.
+- Import `Lockout`, `MemoryLockout`, `MemoryLockoutOptions`, `NewMemoryLockout`, `LockedError`, `CapacityPolicy`, `AllowUntrackedKeys` and `RejectNewKeys` from `auth` instead of `auth/rbac`.
 - Replace `logging.String`, `Int`, `Int64`, `Bool`, `Float64`, `Time` and `Any` with the corresponding `log/slog` constructors.
 
 ## v0.4.6 - 2026-11-22

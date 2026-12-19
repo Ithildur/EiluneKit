@@ -42,9 +42,6 @@ func ValidateStaticPassword(password string) error {
 // VerifyCredential compares two credential strings using an exact byte match.
 // VerifyCredential 使用精确字节匹配比较两段凭据。
 func VerifyCredential(expected, got string) bool {
-	if len(expected) != len(got) {
-		return false
-	}
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(got)) == 1
 }
 

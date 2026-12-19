@@ -22,7 +22,7 @@ type Service struct {
 	passwords PasswordVerifier
 	tokens    TokenManager
 	apiTokens APITokenStore
-	lockout   Lockout
+	lockout   authcore.Lockout
 	events    Events
 	now       func() time.Time
 }
@@ -34,16 +34,16 @@ type ServiceOptions struct {
 	Passwords PasswordVerifier
 	Tokens    TokenManager
 	APITokens APITokenStore
-	Lockout   Lockout
+	Lockout   authcore.Lockout
 	Events    Events
 	Now       func() time.Time
 }
 
 // NewService returns a Service.
-// APITokens is optional. Lockout defaults to NewMemoryLockout.
+// APITokens is optional. Lockout defaults to auth.NewMemoryLockout.
 // Login requires Users, Passwords, and Tokens.
 // NewService 返回 Service。
-// APITokens 可选。Lockout 默认使用 NewMemoryLockout。
+// APITokens 可选。Lockout 默认使用 auth.NewMemoryLockout。
 // 登录需要 Users、Passwords 和 Tokens。
 func NewService(opts ServiceOptions) (*Service, error) {
 	if opts.Users == nil {
@@ -57,7 +57,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	}
 	lockout := opts.Lockout
 	if lockout == nil {
-		lockout = NewMemoryLockout(MemoryLockoutOptions{})
+		lockout = authcore.NewMemoryLockout(authcore.MemoryLockoutOptions{})
 	}
 	now := opts.Now
 	if now == nil {
@@ -89,10 +89,7 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (Tokens, bool, er
 		return Tokens{}, false, ErrLockoutKeyRequired
 	}
 	if req.Username == "" || req.Password == "" {
-		if err := s.rejectLogin(ctx, req, "", LoginFailureInvalidCredentials); err != nil {
-			return Tokens{}, false, err
-		}
-		return Tokens{}, false, nil
+		return Tokens{}, false, s.rejectLogin(ctx, req, "", LoginFailureInvalidCredentials)
 	}
 	if until, locked, err := s.lockout.Check(ctx, req.LockoutKey); err != nil {
 		if errors.Is(err, ErrLockoutCapacity) {
@@ -111,7 +108,7 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (Tokens, bool, er
 		}); err != nil {
 			return Tokens{}, false, err
 		}
-		return Tokens{}, false, LockedError{Until: until}
+		return Tokens{}, false, authcore.LockedError{Until: until}
 	}
 
 	user, ok, err := s.users.GetUserByUsername(ctx, req.Username)
@@ -119,10 +116,7 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (Tokens, bool, er
 		return Tokens{}, false, fmt.Errorf("load user by username: %w", err)
 	}
 	if !ok {
-		if err := s.rejectLogin(ctx, req, "", LoginFailureInvalidCredentials); err != nil {
-			return Tokens{}, false, err
-		}
-		return Tokens{}, false, nil
+		return Tokens{}, false, s.rejectLogin(ctx, req, "", LoginFailureInvalidCredentials)
 	}
 	if strings.TrimSpace(user.ID) == "" {
 		return Tokens{}, false, ErrUserIDRequired
@@ -131,20 +125,14 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (Tokens, bool, er
 		return Tokens{}, false, ErrUserIDInvalid
 	}
 	if user.Disabled {
-		if err := s.rejectLogin(ctx, req, user.ID, LoginFailureDisabled); err != nil {
-			return Tokens{}, false, err
-		}
-		return Tokens{}, false, nil
+		return Tokens{}, false, s.rejectLogin(ctx, req, user.ID, LoginFailureDisabled)
 	}
 	passwordOK, err := s.passwords.VerifyPassword(ctx, user, req.Password)
 	if err != nil {
 		return Tokens{}, false, fmt.Errorf("verify password: %w", err)
 	}
 	if !passwordOK {
-		if err := s.rejectLogin(ctx, req, user.ID, LoginFailureInvalidCredentials); err != nil {
-			return Tokens{}, false, err
-		}
-		return Tokens{}, false, nil
+		return Tokens{}, false, s.rejectLogin(ctx, req, user.ID, LoginFailureInvalidCredentials)
 	}
 	if err := s.lockout.Clear(ctx, req.LockoutKey); err != nil {
 		return Tokens{}, false, fmt.Errorf("clear login lockout: %w", err)
@@ -425,7 +413,7 @@ func (s *Service) rejectLogin(ctx context.Context, req LoginRequest, userID, rea
 		return fmt.Errorf("record login failure: %w", err)
 	}
 	if locked {
-		return LockedError{Until: lockedUntil}
+		return authcore.LockedError{Until: lockedUntil}
 	}
 	return nil
 }

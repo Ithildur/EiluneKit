@@ -21,7 +21,7 @@ Default HTTP paths:
 
 Login is rate-limited to five requests per minute per client IP prefix (IPv4 /24, IPv6 /40) by default. `Options.RateLimit` uses the same options as `auth/http`; set `Disabled` when an outer limiter owns this policy. Trusted proxies and client IP headers inherit from the handler unless overridden in the rate-limit options. Refresh and other endpoints do not use this login limiter.
 
-Credential, lockout, and capacity rejections all return the same `401 unauthorized` response with `invalid credentials`, without distinct response headers. Rate limiting independently returns `429 rate_limited`. Backend failures retain their normal error responses. Timing is not equalized, and `RejectNewKeys` can reject valid credentials when full. See [lockout capacity policies](../README.md#service-setup).
+Credential, lockout, and capacity rejections all return the same `401 unauthorized` response with `invalid credentials`, without distinct response headers. Rate limiting independently returns `429 rate_limited`. Backend failures retain their normal error responses. Timing is not equalized, and `auth.RejectNewKeys` can reject valid credentials when full. See [lockout capacity policies](../README.md#service-setup).
 
 Mount and generate the contract from the same route values:
 
@@ -43,7 +43,7 @@ Login lockout uses the client IP and a hash of the submitted username. Configure
 
 - `auth/rbac.Service` with application `UserStore` and `PasswordVerifier`
 - `auth/jwt.Manager` with `auth/store/redissession` for multi-instance session state
-- `auth/rbac.Lockout`; `auth/rbac.Service` defaults to in-memory lockout, so pass Redis or SQL-backed lockout for multi-instance deployments
+- `auth.Lockout`; `auth/rbac.Service` defaults to in-memory lockout, so pass Redis or SQL-backed lockout for multi-instance deployments
 - `auth/rbac.APITokenStore` when API tokens should authenticate through the same Bearer middleware
 - `Options.RolePolicy` for role hierarchy, or the default exact-role policy for simple projects
 

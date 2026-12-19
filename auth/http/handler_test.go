@@ -129,7 +129,7 @@ func mustNewTestRouter(t *testing.T, auth authhttp.TokenManager, opts authhttp.O
 
 func mustNewStaticPassword(t *testing.T, userID, password string) authhttp.LoginAuthenticator {
 	t.Helper()
-	authenticator, err := authhttp.NewStaticPassword(userID, password)
+	authenticator, err := authcore.NewStaticPassword(userID, password)
 	if err != nil {
 		t.Fatalf("new static password: %v", err)
 	}

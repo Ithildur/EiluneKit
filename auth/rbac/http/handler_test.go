@@ -32,7 +32,7 @@ type captureLockout struct {
 }
 
 type countedLockout struct {
-	corerbac.Lockout
+	authcore.Lockout
 	checks int
 }
 
@@ -119,7 +119,7 @@ func newTestHandler(t *testing.T, options ...rbachttp.Options) (*rbachttp.Handle
 func TestEmptyPasswordPreservesLockoutAndShortCircuit(t *testing.T) {
 	now := time.Now()
 	until := now.Add(time.Hour)
-	lockout := &countedLockout{Lockout: corerbac.NewMemoryLockout(corerbac.MemoryLockoutOptions{
+	lockout := &countedLockout{Lockout: authcore.NewMemoryLockout(authcore.MemoryLockoutOptions{
 		MaxFailures: 2, Window: time.Minute, Lockout: time.Hour,
 		Now: func() time.Time { return now },
 	})}

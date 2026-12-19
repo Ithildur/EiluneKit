@@ -11,6 +11,22 @@ import (
 	authcore "github.com/Ithildur/EiluneKit/auth"
 )
 
+func BenchmarkMemoryLockoutFull(b *testing.B) {
+	const capacity = 10_000
+	lockout := authcore.NewMemoryLockout(authcore.MemoryLockoutOptions{MaxKeys: capacity})
+	ctx := b.Context()
+	for i := range capacity {
+		if _, _, err := lockout.RecordFailure(ctx, strconv.Itoa(i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for b.Loop() {
+		if _, _, err := lockout.RecordFailure(ctx, "new"); !errors.Is(err, authcore.ErrLockoutCapacity) {
+			b.Fatalf("expected capacity error, got %v", err)
+		}
+	}
+}
+
 func TestMemoryLockoutCapacityPolicies(t *testing.T) {
 	for _, policy := range []authcore.CapacityPolicy{authcore.AllowUntrackedKeys, authcore.RejectNewKeys} {
 		t.Run(strconv.Itoa(int(policy)), func(t *testing.T) {
@@ -67,6 +83,32 @@ func TestMemoryLockoutCapacityPolicies(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestMemoryLockoutShorterThanWindow(t *testing.T) {
+	now := time.Now()
+	lockout := authcore.NewMemoryLockout(authcore.MemoryLockoutOptions{
+		MaxKeys: 1, MaxFailures: 2, Window: time.Hour, Lockout: time.Minute,
+		CapacityPolicy: authcore.RejectNewKeys, Now: func() time.Time { return now },
+	})
+	ctx := t.Context()
+	if _, _, err := lockout.RecordFailure(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if _, locked, err := lockout.RecordFailure(ctx, "first"); err != nil || !locked {
+		t.Fatalf("expected lock: locked=%v err=%v", locked, err)
+	}
+	now = now.Add(time.Minute)
+	if _, _, err := lockout.RecordFailure(ctx, "new"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+	if _, _, err := lockout.Check(ctx, "other"); !errors.Is(err, authcore.ErrLockoutCapacity) {
+		t.Fatalf("failure window ended early: %v", err)
+	}
+	if _, locked, err := lockout.RecordFailure(ctx, "new"); err != nil || !locked {
+		t.Fatalf("failure at window endpoint: locked=%v err=%v", locked, err)
 	}
 }
 

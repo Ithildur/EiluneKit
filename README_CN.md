@@ -35,7 +35,7 @@ if err != nil {
 	return err
 }
 
-login, err := authhttp.NewStaticPassword("dashboard-admin", adminPassword)
+login, err := auth.NewStaticPassword("dashboard-admin", adminPassword)
 if err != nil {
 	return err
 }

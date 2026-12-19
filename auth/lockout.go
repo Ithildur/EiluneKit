@@ -95,15 +95,15 @@ type MemoryLockoutOptions struct {
 // 它存储调用方提供 key 的固定长度 hash。
 // 使用 NewMemoryLockout 创建；零值不可直接使用。
 type MemoryLockout struct {
-	mu    sync.Mutex
-	items map[[sha256.Size]byte]lockoutItem
-	opts  MemoryLockoutOptions
+	mu         sync.Mutex
+	items      map[[sha256.Size]byte]lockoutItem
+	opts       MemoryLockoutOptions
+	nextExpiry time.Time
 }
 
 type lockoutItem struct {
-	failures int
-	first    time.Time
-	locked   time.Time
+	failures  int
+	expiresAt time.Time
 }
 
 // NewMemoryLockout returns an in-memory Lockout.
@@ -153,14 +153,11 @@ func (l *MemoryLockout) Check(ctx context.Context, key string) (time.Time, bool,
 	now := l.opts.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	item, ok := l.items[hash]
-	if ok {
-		if !l.expired(item, now) {
-			return item.locked, item.locked.After(now), nil
-		}
-		delete(l.items, hash)
+	item := l.lookup(hash, now)
+	if item.failures >= l.opts.MaxFailures {
+		return item.expiresAt, true, nil
 	}
-	if l.opts.CapacityPolicy == RejectNewKeys && !l.hasCapacity(now) {
+	if item.failures == 0 && l.opts.CapacityPolicy == RejectNewKeys && !l.hasCapacity(now) {
 		return time.Time{}, false, ErrLockoutCapacity
 	}
 	return time.Time{}, false, nil
@@ -186,22 +183,29 @@ func (l *MemoryLockout) RecordFailure(ctx context.Context, key string) (time.Tim
 	now := l.opts.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	item, exists := l.items[hash]
-	if item.locked.After(now) {
-		return item.locked, true, nil
+	item := l.lookup(hash, now)
+	if item.failures >= l.opts.MaxFailures {
+		return item.expiresAt, true, nil
 	}
-	if !exists && !l.hasCapacity(now) {
-		return time.Time{}, false, ErrLockoutCapacity
-	}
-	if !exists || l.expired(item, now) {
-		item = lockoutItem{first: now}
+	if item.failures == 0 {
+		if !l.hasCapacity(now) {
+			return time.Time{}, false, ErrLockoutCapacity
+		}
+		// The failure window includes its endpoint, unlike a lock.
+		// 失败统计窗口包含结束时刻，锁定则不包含。
+		item.expiresAt = now.Add(l.opts.Window).Add(time.Nanosecond)
 	}
 	item.failures++
-	if item.failures >= l.opts.MaxFailures {
-		item.locked = now.Add(l.opts.Lockout)
+	locked := item.failures >= l.opts.MaxFailures
+	if locked {
+		item.expiresAt = now.Add(l.opts.Lockout)
 	}
 	l.items[hash] = item
-	return item.locked, !item.locked.IsZero() && item.locked.After(now), nil
+	l.trackExpiry(item.expiresAt)
+	if locked {
+		return item.expiresAt, true, nil
+	}
+	return time.Time{}, false, nil
 }
 
 // Clear removes key from the lockout state.
@@ -231,19 +235,37 @@ func memoryLockoutKey(key string) ([sha256.Size]byte, error) {
 	return sha256.Sum256([]byte(key)), nil
 }
 
+func (l *MemoryLockout) lookup(hash [sha256.Size]byte, now time.Time) lockoutItem {
+	item, ok := l.items[hash]
+	if ok && !item.expiresAt.After(now) {
+		delete(l.items, hash)
+		return lockoutItem{}
+	}
+	return item
+}
+
+// Deleting or extending an entry can only make the next scan run early.
+// 删除记录或延长有效期最多只会让下次扫描提前。
+func (l *MemoryLockout) trackExpiry(expiry time.Time) {
+	if l.nextExpiry.IsZero() || expiry.Before(l.nextExpiry) {
+		l.nextExpiry = expiry
+	}
+}
+
 func (l *MemoryLockout) hasCapacity(now time.Time) bool {
 	if len(l.items) < l.opts.MaxKeys {
 		return true
 	}
+	if now.Before(l.nextExpiry) {
+		return false
+	}
+	l.nextExpiry = time.Time{}
 	maps.DeleteFunc(l.items, func(_ [sha256.Size]byte, item lockoutItem) bool {
-		return l.expired(item, now)
+		if !item.expiresAt.After(now) {
+			return true
+		}
+		l.trackExpiry(item.expiresAt)
+		return false
 	})
 	return len(l.items) < l.opts.MaxKeys
-}
-
-func (l *MemoryLockout) expired(item lockoutItem, now time.Time) bool {
-	if !item.locked.IsZero() {
-		return !item.locked.After(now)
-	}
-	return now.Sub(item.first) > l.opts.Window
 }
