@@ -8,29 +8,100 @@
 
 `Options.Captcha` 可通过 `captchahttp.Options{Enabled: true, Verify: client.Verify}` 保护登录，默认关闭。启用后要求 `X-Captcha-Token`；验证在限流和 Content-Type 检查之后、凭据认证之前执行。缺少验证函数时 handler 构造失败。验证失败不会降级为无保护登录，也不会计入密码失败次数或创建 session。刷新、退出和当前用户路由保持原行为。启用后的登录契约包含请求头及 CAPTCHA 错误响应。详见 [CAPTCHA 客户端与 HTTP 接入](../../../captcha/README_CN.md)。
 
-默认 HTTP 路径：
+## 客户端会话流程
 
-| 路由 | 用途 |
-|---|---|
-| `POST /auth/login` | 返回 `access_token`、`refresh_token` 和 `user` |
-| `POST /auth/refresh` | 从 JSON body 轮换 `refresh_token` |
-| `POST /auth/logout` | 从 JSON body 吊销 `refresh_token` |
-| `GET /auth/me` | 返回当前主体 |
+客户端通过 JSON 收发刷新令牌。以下示例使用默认路径和占位令牌。
 
-`POST /auth/login` 必须提供 `username`、`password` 和 `persistence`。`session` 对应 `session_only: true`，`persistent` 对应 `session_only: false`。省略 `persistence`、传入空字符串或不支持的值会返回 `400 invalid_persistence`。
+### 登录
 
-密码登录、通行密钥登录和刷新响应中的 `access_expires_at` 和 `refresh_expires_at` 分别表示访问令牌和刷新令牌的过期时间，格式为 RFC 3339。
+```http
+POST /auth/login HTTP/1.1
+Content-Type: application/json
+
+{"username":"alex","password":"local-demo","persistence":"session"}
+```
+
+登录必须提供 `username`、`password` 和 `persistence`。`session` 对应 `session_only: true`，`persistent` 对应 `session_only: false`。`persistence` 缺失、为空字符串或取值无效时返回 `400 invalid_persistence`。
+
+密码登录、通行密钥登录和刷新成功均返回 `200`。两个过期时间均为 RFC 3339 时间戳，分别对应访问令牌和刷新令牌。
+
+```json
+{
+  "access_token": "access-1",
+  "refresh_token": "refresh-1",
+  "access_expires_at": "2026-12-20T10:15:00Z",
+  "refresh_expires_at": "2027-01-03T10:00:00Z",
+  "session_only": true,
+  "user": {
+    "subject": "user-42",
+    "username": "alex",
+    "role": "operator",
+    "scopes": ["vm:read"],
+    "kind": "user"
+  }
+}
+```
+
+### 查询当前身份
+
+使用访问令牌调用 `/auth/me`。成功时返回 `200` 和当前主体。用户名、角色和权限范围为空时省略对应字段。
+
+```http
+GET /auth/me HTTP/1.1
+Authorization: Bearer access-1
+```
+
+```json
+{
+  "user": {
+    "subject": "user-42",
+    "username": "alex",
+    "role": "operator",
+    "scopes": ["vm:read"],
+    "kind": "user"
+  }
+}
+```
+
+### 刷新
+
+```http
+POST /auth/refresh HTTP/1.1
+Content-Type: application/json
+
+{"refresh_token":"refresh-1"}
+```
+
+刷新成功后，用响应中的新令牌对、过期时间和用户信息替换本地状态。旧刷新令牌已失效。假设此时收到的刷新令牌为 `refresh-2`，退出时应提交这个值。
+
+### 退出
+
+```http
+POST /auth/logout HTTP/1.1
+Content-Type: application/json
+
+{"refresh_token":"refresh-2"}
+```
+
+退出成功返回 `204`，无响应体。客户端应清除该会话的令牌。
+
+## 路由与 OpenAPI
 
 挂载与契约生成应使用同一组路由值：
 
 ```go
 routeList := authHandler.Routes()
-err := routes.Mount(r, "", routeList)
+if err := routes.Mount(r, "", routeList); err != nil {
+	return err
+}
 
 spec, err := openapi.Generate(routeList, openapi.Options{
 	Title:   "Application RBAC API",
 	Version: "1.0.0",
 })
+if err != nil {
+	return err
+}
 ```
 
 `Options.BasePath` 是 `*string` 类型的路由前缀：`nil` 默认使用 `"/auth"`，`new("")` 选择根目录，`new("/api/auth")` 选择 `/api/auth`。非空前缀必须以单个斜线开头；尾斜线和首尾空白会被拒绝。

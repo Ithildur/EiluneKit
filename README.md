@@ -1,141 +1,109 @@
 # EiluneKit
 
-**Resources:** [中文](README_CN.md).
+[中文](README_CN.md) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
-EiluneKit is a small Go toolkit for auth, HTTP services, Postgres, Redis, logging, and narrow runtime helpers. Import the packages you need; there is no central framework.
+EiluneKit provides independent Go packages for authentication, HTTP routing, Postgres, Redis and logging. Requires Go 1.27 or newer.
 
-## Installation
+## Quick start
+
+Start in an empty directory and install the latest release for a local server with a fixed password and in-memory sessions.
 
 ```bash
-go get github.com/Ithildur/EiluneKit@latest
+go mod init example.com/dashboard
+go get github.com/Ithildur/EiluneKit/auth/http@latest
 ```
 
-Requires Go 1.27 or newer.
-
-## Design
-
-- `auth` owns shared principal helpers and transport-neutral auth flows. `auth/http` adapts the default session auth flow to HTTP; `auth/rbac` and `auth/rbac/http` handle multi-user JSON bearer auth.
-- [`auth/passkey`](auth/passkey/README.md) adds optional WebAuthn registration and login with ML-DSA-44/ES256 negotiation, reusing either auth session integration.
-- `http/routes` binds tagged request structs to typed handlers with `NewBlueprint()`. Use `Route.Handler` for native HTTP handlers. `NewBlueprintLegacy()` is deprecated.
-- Built-in auth is optional. Applications can use their own middleware, principals, sessions, and login routes; see [application authentication](http/routes/README.md#application-authentication).
-- `tools/openapi` generates and validates OpenAPI 3.1 JSON from the final route metadata. The generator adds no runtime validation.
-- `http/static` mounts static files and SPA handlers from project-relative paths such as `dist` or `web/dist`.
-- `postgres/migration` runs explicit Goose-backed Postgres migrations with session advisory locking and startup checks for pending or newer schemas.
-
-## Usage
-
-Minimal single-process auth setup without Redis or Postgres:
+Save the following as `main.go`.
 
 ```go
-store := authstore.NewMemoryStore()
+package main
 
-manager, err := authjwt.New(signingKey, store)
-if err != nil {
-	return err
-}
+import (
+	"log"
+	"net/http"
+	"os"
+	"time"
 
-login, err := auth.NewStaticPassword("dashboard-admin", adminPassword)
-if err != nil {
-	return err
-}
+	"github.com/Ithildur/EiluneKit/auth"
+	authhttp "github.com/Ithildur/EiluneKit/auth/http"
+	authjwt "github.com/Ithildur/EiluneKit/auth/jwt"
+	authstore "github.com/Ithildur/EiluneKit/auth/store"
+	"github.com/go-chi/chi/v5"
+)
 
-authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
-	LoginAuthenticator: login,
-})
-if err != nil {
-	return err
-}
+func main() {
+	manager, err := authjwt.New(os.Getenv("SIGNING_KEY"), authstore.NewMemoryStore())
+	if err != nil {
+		log.Fatal(err)
+	}
+	login, err := auth.NewStaticPassword("dashboard-admin", os.Getenv("ADMIN_PASSWORD"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	handler, err := authhttp.NewHandler(manager, authhttp.Options{LoginAuthenticator: login})
+	if err != nil {
+		log.Fatal(err)
+	}
 
-if err := authHandler.Register(r); err != nil {
-	return err
+	r := chi.NewRouter()
+	if err := handler.Register(r); err != nil {
+		log.Fatal(err)
+	}
+	server := &http.Server{Addr: "127.0.0.1:18080", Handler: r, ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(server.ListenAndServe())
 }
 ```
 
-Static password auth ignores the request username and returns the configured user ID when the password matches. `POST /auth/login` still requires `persistence` with `session` or `persistent`.
+The signing key must contain at least 32 bytes after trimming surrounding whitespace. This command generates a temporary key with OpenSSL. Use the example password only for this local demo.
 
-This uses in-process session storage for one process; sessions are not shared across instances and do not survive process restarts.
-
-Both built-in session stores default to 255 unexpired sessions per user. A positive limit sets the maximum and zero disables it. For negative limits, `authstore.NewMemoryStoreWithLimit` panics and `redissession.NewWithLimit` returns an error. The following example disables the limit.
-
-```go
-memoryStore := authstore.NewMemoryStoreWithLimit(0)
-redisStore, err := redissession.NewWithLimit(client, redissession.Options{}, 0)
-if err != nil {
-	return err
-}
+```bash
+go mod tidy
+SIGNING_KEY="$(openssl rand -hex 32)" ADMIN_PASSWORD=local-demo go run .
 ```
 
-Creation and capacity checks are atomic. Expired sessions do not consume slots; existing sessions are preserved and may refresh or be revoked. A full user cannot create another session: direct callers receive `authstore.ErrSessionLimitReached`, while both auth HTTP adapters return the normal `401 unauthorized` / `invalid credentials` response. No tokens or cookies are returned for the rejected login.
+Log in from another terminal. Static password authentication checks only the password and uses the configured user ID `dashboard-admin` on success.
 
-Memory limits apply to one store instance. Redis limits apply within the configured namespace; all writers must use the same policy. Custom `SessionStore` implementations own their capacity policy. The limit counts stored, unexpired sessions, including session-only cookies; closing a browser does not revoke server-side state. It is not a global memory quota.
+```bash
+curl -i http://127.0.0.1:18080/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"local-demo","persistence":"session"}'
+```
 
-Start with the package docs:
+A successful login returns `200`, an access token and a CSRF token, and sets two cookies. See the [cookie session flow](auth/http/README.md#client-session-flow) for refresh and logout.
 
-- `http/routes/README.md`: route declarations, `Blueprint`, `NewHandler`, and lower-level `Route`/`Mount`
-- `http/middleware/README.md`: request IDs, recovery, CORS, compression, access logging, and limits
-- [http/response/README.md](http/response/README.md): JSON error presets, overrides, and custom business handlers
-- `auth/http/README.md`: single-user cookie auth endpoints and bearer middleware for `chi`
-- `auth/rbac/http/README.md`: multi-user JSON bearer auth endpoints and role/scope middleware
-- `postgres/README.md`: GORM and pgx connection helpers, plus explicit schema migrations
-- `redis/README.md`: Redis client setup and TLS option
+## Package guides
 
-## Package Layout
+| Package | Purpose |
+|---|---|
+| [`auth/http`](auth/http/README.md) | Cookie sessions, Bearer middleware and login lockout |
+| [`auth/rbac`](auth/rbac/README.md) | Users, roles, scopes and API tokens |
+| [`auth/rbac/http`](auth/rbac/http/README.md) | Bearer login, token rotation and authorization |
+| [`auth/passkey`](auth/passkey/README.md) | WebAuthn registration, login and credential storage |
+| [`captcha`](captcha/README.md) | Cap, Turnstile and reCAPTCHA verification |
+| [`http/routes`](http/routes/README.md) | Typed Blueprint handlers, routing and OpenAPI 3.1 generation |
+| [`http/middleware`](http/middleware/README.md) | CORS, compression, logging, recovery and request limits |
+| [`http/response`](http/response/README.md) | JSON responses and error handlers |
+| [`http/static`](http/static/README.md) | Static files and SPA routing |
+| [`postgres`](postgres/README.md) | pgx, GORM and database migrations |
+| [`redis`](redis/README.md) | Redis clients, TLS and session storage |
+| [`logging`](logging/README.md) | Structured logging with slog |
 
-- `auth`: shared principal helpers, transport-neutral auth service, credential interfaces, static password helpers, and login lockout primitives
-- `auth/rbac`: multi-user auth service, principal loading, role policy, lockout, API token, and audit hook contracts
-- `auth/http`: default session auth handlers, bearer middleware, login rate limiting, optional login lockout, and session revocation endpoints
-- `auth/rbac/http`: JSON bearer auth handlers and RBAC middleware
-- `auth/jwt`: access and refresh JWT issuance backed by `auth/store`
-- `auth/session`: cookie and CSRF helpers
-- `auth/store`: session and token state interfaces and memory store
-- `auth/store/redissession`: Redis-backed auth session store
-- [`captcha`](captcha/README.md): Cap, Turnstile and reCAPTCHA token verification
-- `captcha/http`: optional CAPTCHA middleware and built-in login protection
-- `http/decoder`: JSON request decoding helpers
-- `http/middleware`: request IDs, recovery, CORS, compression, JSON-only guards, access logging, and limits
-- `http/response`: JSON writers and optional error handlers
-- `http/routes`: declarative routes, request and response contracts, and runtime mounting
-- `http/static`: static file and SPA mounting helpers
-- `postgres/dbtypes`: thin database type aliases
-- `postgres/gorm`: Postgres DSN and `*gorm.DB` helpers
-- `postgres/migration`: Goose-backed Postgres migration execution and schema-version checks
-- `postgres/pgx`: Postgres DSN and `*pgxpool.Pool` helpers
-- `redis`: Redis client helpers
-- `logging`: slog-based logging helpers
-- `appdir`: application home directory discovery
-- `contextutil`: context and timeout helpers
-- `clientip`: client IP extraction helpers
-- `tools/openapi`: optional OpenAPI 3.1 generation and validation
+Read the guides at the Git tag matching your installed release. To follow the guides on `main`, run `go get github.com/Ithildur/EiluneKit@main`.
 
-## Documentation
+The HTTP packages also work with [your own authentication middleware](http/routes/README.md#application-authentication). Run [`tools/openapi`](http/routes/README.md#openapi-31) separately to generate an OpenAPI contract from the same routes you mount.
 
-- `auth/rbac/README.md`
-- `auth/rbac/README_CN.md`
-- `auth/http/README.md`
-- `auth/http/README_CN.md`
-- `auth/rbac/http/README.md`
-- `auth/rbac/http/README_CN.md`
-- `http/routes/README.md`
-- `http/routes/README_CN.md`
-- `http/middleware/README.md`
-- `http/middleware/README_CN.md`
-- `http/response/README.md`
-- `http/response/README_CN.md`
-- `postgres/README.md`
-- `postgres/README_CN.md`
-- `redis/README.md`
-- `redis/README_CN.md`
-- `SECURITY.md`
-- `SECURITY_CN.md`
+## Session limits
+
+In-memory sessions belong to one process and expire on restart. Multiple instances can share a [Redis session store](redis/README.md#session-storage). All writers in a namespace must use the same limit.
+
+Both built-in stores default to 255 unexpired sessions per user. Set a limit with `authstore.NewMemoryStoreWithLimit` or `redissession.NewWithLimit`. Zero disables the limit. A negative value panics in the memory constructor and returns an error in the Redis constructor. Custom `SessionStore` implementations define their own policy.
+
+Capacity checks and creation are atomic. At capacity, existing sessions can still refresh or be revoked. Creating a session returns `authstore.ErrSessionLimitReached`. Both HTTP adapters return `401 unauthorized` with `invalid credentials` and issue no tokens or cookies. Closing a browser leaves server-side sessions active, so unexpired session-only logins still count toward the limit.
 
 ## Development
 
-Run tests from the repository root:
-
-```bash
-go test ./...
-```
+Run `go test ./...` from the repository root.
 
 ## License
 
-MIT. See `LICENSE`.
+[MIT](LICENSE).

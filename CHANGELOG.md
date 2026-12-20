@@ -1,39 +1,37 @@
 # Changelog
 
-## Unreleased
+## v0.5.0 - 2026-12-20
 
 ### Breaking
 
-- `routes.NewBlueprint()` now registers `func(context.Context, Req) (Resp, error)` handlers with tagged request structs and JSON responses. To keep existing HTTP handlers and positional path arguments, switch to `routes.NewBlueprintLegacy()` and change explicit `*routes.Blueprint` references for those handlers to `*routes.BlueprintLegacy`. Both builders support `Include` with children implementing `RoutesAt(string) []routes.Route`.
-- Typed endpoints check standard JSON field names for conflicts at registration, including nested structs. Registration skips the field-name check for types with custom decoders. Requests reject unexported embedded fields without `json:"-"` and request-level custom decoders on mixed inputs. Read `Accept`, `Authorization` and `Content-Type` from `routes.HTTP(ctx).Request.Header` or middleware instead of declaring them with `header` tags.
-- `openapi.Generate` now rejects invalid request header parameter names on all routes, including manually constructed routes and `BlueprintLegacy` endpoints. Use valid HTTP tokens such as `X-Trace` in place of `X Trace`.
-- Typed endpoints reject input bindings on unexported fields, invalid HTTP header names and bare `time.Duration` in JSON requests or responses at registration, including values in embedded maps. Use an integer with explicit units or a custom JSON codec for durations.
-- Typed handlers returning `(struct{}, error)` now default to 204 without a body. Register them directly. To keep 200 with the JSON object `{}`, set `routes.Status(http.StatusOK)`.
-- `session.SetRefreshCookie`, `session.SetCSRFCookie` and `session.ClearCookie` now accept any writer with `Header() http.Header`, including `routes.HTTP(ctx)`. Direct calls with `http.ResponseWriter` still work. If a callback requires the old function signature, wrap the call in a function with that signature.
-- RBAC password login now requires `persistence`. Send `"persistent"` to keep the previous default or `"session"` for a session-only login. Omitting the field or sending an empty string returns `400 invalid_persistence`.
-- RBAC password login, passkey login and refresh responses no longer include `expires_at`. Read `access_expires_at` for the same timestamp. `refresh_expires_at` and the cookie-based `auth/http` responses are unchanged.
-- Custom `rbac.TokenManager` implementations must provide `RotateRefreshTokensIf` in place of the separate `ValidateRefreshToken` and `RotateRefreshTokens` calls. Validate the token, call `allow(subject)` synchronously once, and rotate only on approval while the token remains valid. The built-in `jwt.Manager` supports both RBAC and the existing cookie API.
-- Custom `store.SessionStore` implementations must check session expiry, owner, user version and the previous refresh ID atomically in `RotateRefresh`. Redis now checks `expires_at` against server time during rotation, even if the key still exists. Keep application and Redis clocks synchronized.
+- `routes.NewBlueprint()` now accepts `func(context.Context, Req) (Resp, error)` handlers. To keep HTTP handlers with positional path arguments, use `routes.NewBlueprintLegacy()` and change their explicit `*routes.Blueprint` references to `*routes.BlueprintLegacy`. Both builders can include children implementing `RoutesAt(string) []routes.Route`.
+- `routes.Router` and `routes.NewRouter` have been removed. Append `routes.WithPrefix` results in order and pass the slice to `routes.Mount`, `routes.NewHandler`, `routes.ExportJSON` or `routes.ExportMarkdown`. Use `routes.WithPrefix("", batch)` to copy routes with complete paths.
+- `openapi.Generate` rejects invalid HTTP header parameter names on all routes. Use valid tokens such as `X-Trace` in place of `X Trace`.
+- Regenerate OpenAPI clients that treat default-encoded `[N]byte` or `uuid.UUID` as integer arrays. Their schemas now describe Base64 strings and UUID strings respectively. Explicit JSON schemas take precedence. The JSON payloads are unchanged.
+- RBAC password login requires `persistence`. Send `"persistent"` to retain the previous default or `"session"` for a session-only login. Missing, empty or unsupported values return `400 invalid_persistence`.
+- RBAC password login, passkey login and refresh responses no longer include `expires_at`. Read `access_expires_at` for the same timestamp. The `refresh_expires_at` field and cookie-based `auth/http` responses are unchanged.
+- Custom `rbac.TokenManager` implementations must provide `RotateRefreshTokensIf` in place of separate `ValidateRefreshToken` and `RotateRefreshTokens` calls. Validate the token, call `allow(subject)` synchronously once, and rotate only on approval while the token remains valid. The built-in `jwt.Manager` supports both RBAC and the existing cookie API.
+- Custom `store.SessionStore` implementations must check session expiry, owner, user version and the previous refresh ID atomically in `RotateRefresh`. Redis checks `expires_at` against server time even if the key still exists. Keep application and Redis clocks synchronized.
 - `redissession.New` and `NewWithLimit` now return `(*Store, error)`. Handle construction errors for nil clients and clients without `ContextTimeoutEnabled`. Negative limits now return an error instead of panicking.
 - Use `auth.NewStaticPassword`, `auth.ValidateStaticPassword` and `auth.VerifyCredential` in place of the removed `auth/http` wrappers.
 - Import `Lockout`, `MemoryLockout`, `MemoryLockoutOptions`, `NewMemoryLockout`, `LockedError`, `CapacityPolicy`, `AllowUntrackedKeys` and `RejectNewKeys` from `auth` instead of `auth/rbac`.
+- `session.SetRefreshCookie`, `session.SetCSRFCookie` and `session.ClearCookie` now accept any writer with `Header() http.Header`, including `routes.HTTP(ctx)`. Direct calls with `http.ResponseWriter` still work. Wrap calls used as callbacks with the previous signature.
 - Replace `logging.String`, `Int`, `Int64`, `Bool`, `Float64`, `Time` and `Any` with the corresponding `log/slog` constructors.
-- Removed `routes.Router` and `routes.NewRouter`. Append `routes.WithPrefix` results in order and pass the slice to `routes.Mount`, `routes.NewHandler`, `routes.ExportJSON` or `routes.ExportMarkdown`. Use `routes.WithPrefix("", batch)` for a separate copy of routes with complete paths.
 
 ### Added
 
-- Typed Blueprint handlers can use `routes.HTTP(ctx)` to access the request and set headers, cookies and a per-request success status. Pending changes are discarded on handler or JSON encoding errors.
-- Use `routes.Status` on typed Blueprint endpoints to set the success status for HTTP and OpenAPI. A handler that returns 204 or 205 requires a `struct{}` result. Routes can also document empty responses sent by middleware. HEAD uses the same JSON encoding and error handling as GET. The HTTP server omits the body.
-- Typed Blueprint handlers can return `routes.Error(status, code, message)` to send a 4xx or 5xx JSON response. Wrapping with `%w` preserves the public response.
-- Typed Blueprint endpoints automatically document `4XX` and `5XX` JSON errors in OpenAPI. Specific status codes take precedence. HEAD responses retain descriptions and headers and omit all response bodies.
+- Typed Blueprint endpoints bind `path`, `query`, `header` and `json` fields on request structs and infer OpenAPI parameters, request bodies and responses. Registration checks binding sources, header names and JSON field conflicts. See the [request model rules](http/routes/README.md#blueprint) for custom decoders, embedded fields and duration units.
+- Typed endpoints return 200 JSON by default, or 204 without a body for `struct{}`. Set `routes.Status(http.StatusOK)` to return `{}` with 200. Status 204 or 205 requires a `struct{}` result. `routes.Status` sets the success status for HTTP and OpenAPI.
+- Use `routes.HTTP(ctx)` to access the request and set headers, cookies or a per-request success status. Pending changes are discarded on handler or JSON encoding errors.
+- Return `routes.Error(status, code, message)` for a public 4xx or 5xx JSON error. Wrapping with `%w` preserves the public response. OpenAPI includes `4XX` and `5XX` defaults, with specific status codes taking precedence.
+- Typed HEAD endpoints use the same JSON encoding and error handling as GET. The HTTP server omits the body. OpenAPI retains descriptions and headers without response bodies.
 
 ### Deprecated
 
-- `routes.NewBlueprintLegacy()` and `routes.BlueprintLegacy` remain available for positional path arguments. Use `routes.NewBlueprint()` with tagged request fields for new endpoints, or set `routes.Route.Handler` for direct HTTP access.
+- `routes.NewBlueprintLegacy()` and `routes.BlueprintLegacy` support positional path arguments. Use `routes.NewBlueprint()` for new typed endpoints or `routes.Route.Handler` for direct HTTP access.
 
 ### Fixed
 
-- OpenAPI schemas now describe `uuid.UUID` as a string with format `uuid`, matching its text encoding.
 - OpenAPI 3.1 schemas allow `null` for pointers without making required fields optional or changing shared definitions. Explicit `jsonschema:"nullable"` uses `anyOf` and preserves constraints added by `JSONSchemaExtend()`. `JSONSchemaProperty()` applies to fields declared by its receiver.
 - OpenAPI uses the type returned by `JSONSchemaAlias()` for field nullability and component identity. The alias and its wire type can share a component name.
 - Ignored and shadowed embedded fields no longer affect OpenAPI nullability or cause typed routes to reject a hidden `time.Duration`.

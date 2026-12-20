@@ -48,6 +48,64 @@ if err := authHandler.Register(r); err != nil {
 
 `POST /auth/login` 接收 `username`、`password` 和必填的 `persistence` 字段，取值为 `persistent` 或 `session`。`LoginAuthenticator` 负责校验；handler 返回 access token，并按对应策略写入 refresh/CSRF cookie。
 
+## 客户端会话流程
+
+以下示例使用默认路径和 Cookie 名称，令牌值为占位符。固定口令认证可省略 `username`。`session` 创建浏览器会话 Cookie，`persistent` 让 Cookie 保留到刷新令牌过期。
+
+```http
+POST /auth/login HTTP/1.1
+Content-Type: application/json
+
+{"username":"alex","password":"local-demo","persistence":"session"}
+```
+
+登录成功返回 `200`，同时写入两个 Cookie。`refresh` 是 HttpOnly Cookie，保存刷新令牌。`csrf` 可由脚本读取，值与响应中的 `csrf_token` 相同。
+
+```json
+{
+  "access_token": "access-1",
+  "expires_at": "2026-12-20T10:15:00Z",
+  "csrf_token": "csrf-1"
+}
+```
+
+访问受保护的接口时发送 `Authorization: Bearer access-1`。`expires_at` 是访问令牌的过期时间。刷新和退出时，浏览器自动发送匹配的 Cookie，客户端需将当前 `csrf` 值放入 `X-CSRF-Token`。两个请求都不需要请求体。
+
+```http
+POST /auth/refresh HTTP/1.1
+Cookie: refresh=refresh-1; csrf=csrf-1
+X-CSRF-Token: csrf-1
+```
+
+刷新成功返回 `200`，响应结构与登录相同，两个 Cookie 都会轮换。用新响应更新访问令牌和过期时间。下一次刷新或退出时使用新的 CSRF 值。缺少刷新 Cookie 或 CSRF 校验失败均返回 `401`。
+
+```http
+POST /auth/logout HTTP/1.1
+Cookie: refresh=refresh-2; csrf=csrf-2
+X-CSRF-Token: csrf-2
+```
+
+退出成功返回 `204`，吊销该会话并清除两个 Cookie。客户端应丢弃本地保存的令牌。
+
+### 外层路由前缀
+
+默认 `BasePath` 为 `/auth`，刷新 Cookie 的路径也是 `/auth`。若应用在外层挂载 `/api`，浏览器访问的刷新路径变为 `/api/auth/refresh`，默认 Cookie 路径无法匹配，刷新会返回 `401`。请显式设置浏览器可见的路径。
+
+```go
+authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
+	LoginAuthenticator: login,
+	RefreshCookiePath:  "/api/auth",
+})
+if err != nil {
+	return err
+}
+if err := routes.Mount(r, "/api", authHandler.Routes()); err != nil {
+	return err
+}
+```
+
+若直接使用 `BasePath: new("/api/auth")` 并调用 `authHandler.Register(r)`，刷新 Cookie 已默认使用 `/api/auth`，无需再加前缀。
+
 ## 固定口令
 
 固定共享口令：
@@ -130,21 +188,26 @@ header 名为空时默认使用 `X-API-Key`。
 
 ```go
 routeList := authHandler.Routes()
-err := routes.Mount(r, "", routeList)
+if err := routes.Mount(r, "", routeList); err != nil {
+	return err
+}
 
 spec, err := openapi.Generate(routeList, openapi.Options{
 	Title:   "Application Auth API",
 	Version: "1.0.0",
 })
+if err != nil {
+	return err
+}
 ```
 
 ## 选项
 
 - `LoginAuthenticator`：必需的凭据校验入口
 - `BasePath`：`*string` 类型的路由前缀；`nil` 默认使用 `"/auth"`，`new("")` 选择根目录，`new("/api/auth")` 选择 `/api/auth`。非空前缀必须以单个斜线开头；尾斜线和首尾空白会被拒绝。
-- `RefreshCookiePath`：浏览器可见的 refresh cookie 绝对路径；默认是 `/` 加上解析后的 `BasePath`
+- `RefreshCookiePath` 为浏览器可见的刷新 Cookie 绝对路径。默认使用 `BasePath`，空前缀时使用 `/`。详见[外层路由前缀](#外层路由前缀)。
 - `CSRFCookiePath`：CSRF cookie 路径；默认 `/`
-- `RefreshCookieName`、`CSRFCookieName`、`CSRFHeaderName`：cookie 与 header 名称
+- `RefreshCookieName`、`CSRFCookieName` 和 `CSRFHeaderName` 分别默认为 `refresh`、`csrf` 和 `X-CSRF-Token`。
 - `CookieSameSite`：可选的认证 cookie `SameSite` 覆盖项；零值保持基于 TLS / 代理推导的自动行为
 - `TrustedProxies`：登录限流和安全 cookie 协议判断使用的转发代理信任边界
 - `ClientIPHeaders`：登录锁定和限流接受的客户端 IP 头，按优先级排列。Nil 依次使用 `X-Forwarded-For`、`X-Real-IP`、`Forwarded`、`True-Client-IP`、`CF-Connecting-IP`；`[]string{}` 禁用这些头。非空列表替换默认值，例如 `[]string{"X-Forwarded-For"}`。非 nil 的 `RateLimit.ClientIPHeaders` 覆盖此配置。Cookie 协议判断独立处理。

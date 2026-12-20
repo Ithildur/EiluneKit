@@ -48,6 +48,64 @@ if err := authHandler.Register(r); err != nil {
 
 `POST /auth/login` accepts `username`, `password`, and a required `persistence` field with `persistent` or `session`. `LoginAuthenticator` verifies the credentials; the handler returns an access token and sets refresh/CSRF cookies with matching persistence.
 
+## Client session flow
+
+These examples use the default paths and cookie names with placeholder tokens. Static password authentication allows you to omit `username`. Use `session` for browser session cookies or `persistent` to keep cookies until the refresh token expires.
+
+```http
+POST /auth/login HTTP/1.1
+Content-Type: application/json
+
+{"username":"alex","password":"local-demo","persistence":"session"}
+```
+
+A successful login returns `200` and sets two cookies. The HttpOnly `refresh` cookie holds the refresh token. Scripts can read the `csrf` cookie, which matches `csrf_token` in the response.
+
+```json
+{
+  "access_token": "access-1",
+  "expires_at": "2026-12-20T10:15:00Z",
+  "csrf_token": "csrf-1"
+}
+```
+
+Send `Authorization: Bearer access-1` to protected endpoints. The access token expires at `expires_at`. For refresh and logout, the browser sends matching cookies automatically. Copy the current `csrf` value into `X-CSRF-Token`. Both requests have empty bodies.
+
+```http
+POST /auth/refresh HTTP/1.1
+Cookie: refresh=refresh-1; csrf=csrf-1
+X-CSRF-Token: csrf-1
+```
+
+A successful refresh returns `200` with the same response shape as login and rotates both cookies. Update the access token and expiry from the response. Use the new CSRF value on the next refresh or logout. A missing refresh cookie or failed CSRF check returns `401`.
+
+```http
+POST /auth/logout HTTP/1.1
+Cookie: refresh=refresh-2; csrf=csrf-2
+X-CSRF-Token: csrf-2
+```
+
+Successful logout returns `204`, revokes the session and clears both cookies. Discard any locally stored tokens.
+
+### Outer route prefixes
+
+The default `BasePath` and refresh cookie path are both `/auth`. Mounting under `/api` moves the public refresh endpoint to `/api/auth/refresh`. The default cookie path no longer matches, so refresh returns `401`. Set the browser-visible path explicitly.
+
+```go
+authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
+	LoginAuthenticator: login,
+	RefreshCookiePath:  "/api/auth",
+})
+if err != nil {
+	return err
+}
+if err := routes.Mount(r, "/api", authHandler.Routes()); err != nil {
+	return err
+}
+```
+
+Alternatively, set `BasePath: new("/api/auth")` and call `authHandler.Register(r)` directly. The refresh cookie path then defaults to `/api/auth` without an outer prefix.
+
 ## Static Credential
 
 For a fixed shared secret:
@@ -130,21 +188,26 @@ Default HTTP paths:
 
 ```go
 routeList := authHandler.Routes()
-err := routes.Mount(r, "", routeList)
+if err := routes.Mount(r, "", routeList); err != nil {
+	return err
+}
 
 spec, err := openapi.Generate(routeList, openapi.Options{
 	Title:   "Application Auth API",
 	Version: "1.0.0",
 })
+if err != nil {
+	return err
+}
 ```
 
 ## Options
 
 - `LoginAuthenticator`: required credential verification entrypoint
 - `BasePath`: `*string` route prefix; `nil` defaults to `"/auth"`, `new("")` selects the root, and `new("/api/auth")` selects `/api/auth`. Non-empty prefixes require a single leading slash; trailing slashes and surrounding whitespace are rejected.
-- `RefreshCookiePath`: browser-visible absolute refresh-cookie path; defaults to `/` followed by the resolved `BasePath`
+- `RefreshCookiePath` is the browser-visible absolute path of the refresh cookie. It defaults to `BasePath` or `/` for an empty prefix. See [outer route prefixes](#outer-route-prefixes).
 - `CSRFCookiePath`: CSRF cookie path; default `/`
-- `RefreshCookieName`, `CSRFCookieName`, `CSRFHeaderName`: cookie and header names
+- `RefreshCookieName`, `CSRFCookieName` and `CSRFHeaderName` default to `refresh`, `csrf` and `X-CSRF-Token`, respectively.
 - `CookieSameSite`: optional auth cookie `SameSite` override; zero keeps automatic TLS/proxy-derived behavior
 - `TrustedProxies`: forwarded-header trust boundary for rate limiting and secure-cookie detection
 - `ClientIPHeaders`: accepted client IP headers in priority order for login lockout and rate limiting. Nil uses `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `True-Client-IP`, then `CF-Connecting-IP`; `[]string{}` disables them. A non-empty list replaces the defaults, for example `[]string{"X-Forwarded-For"}`. `RateLimit.ClientIPHeaders` overrides this setting when non-nil. Cookie scheme detection is separate.

@@ -1,142 +1,109 @@
 # EiluneKit
 
-**资源：** [English](README.md)。
+[English](README.md) · [变更记录](CHANGELOG.md) · [安全策略](SECURITY_CN.md)
 
-EiluneKit 是一组小型 Go 工具包，覆盖认证、HTTP 服务、Postgres、Redis、日志和少量运行时辅助。按需导入包；这里没有中心化框架。
+EiluneKit 是一组可独立使用的 Go 工具包，提供认证、HTTP 路由、Postgres、Redis 和日志功能。需要 Go 1.27 或更高版本。
 
-[`auth/passkey`](auth/passkey/README_CN.md) 提供可选 WebAuthn 注册与登录，协商 ML-DSA-44 / ES256，并按需复用普通 auth 或 RBAC 会话。
+## 快速开始
 
-## 安装
+在空目录中安装最新发布版，启动一个使用固定口令和内存会话的本地服务。
 
 ```bash
-go get github.com/Ithildur/EiluneKit@latest
+go mod init example.com/dashboard
+go get github.com/Ithildur/EiluneKit/auth/http@latest
 ```
 
-需要 Go 1.27 或更高版本。
-
-## 设计
-
-- `auth` 提供通用 principal 辅助和与传输层无关的认证流程。`auth/http` 将默认 session auth flow 适配到 HTTP；`auth/rbac` 和 `auth/rbac/http` 处理多用户 JSON bearer 认证。
-- `http/routes` 用 `NewBlueprint()` 注册泛型处理函数，按结构体标签绑定请求。原生 HTTP 处理函数使用 `Route.Handler`。`NewBlueprintLegacy()` 已弃用。
-- 内置 auth 是可选模块。应用可以使用自己的中间件、主体、会话和登录路由，见[应用认证接入](http/routes/README_CN.md#应用认证接入)。
-- `tools/openapi` 根据最终路由元数据生成并校验 OpenAPI 3.1 JSON。生成器不参与运行时校验。
-- `http/static` 从项目内相对路径（例如 `dist`、`web/dist`）挂载静态文件和 SPA。
-- `postgres/migration` 使用 Goose 显式执行 Postgres 迁移，并提供 session advisory lock，以及待执行迁移和超前 schema 检查。
-
-## 使用
-
-不使用 Redis 或 Postgres 的单进程最小认证组合：
+将以下代码保存为 `main.go`。
 
 ```go
-store := authstore.NewMemoryStore()
+package main
 
-manager, err := authjwt.New(signingKey, store)
-if err != nil {
-	return err
-}
+import (
+	"log"
+	"net/http"
+	"os"
+	"time"
 
-login, err := auth.NewStaticPassword("dashboard-admin", adminPassword)
-if err != nil {
-	return err
-}
+	"github.com/Ithildur/EiluneKit/auth"
+	authhttp "github.com/Ithildur/EiluneKit/auth/http"
+	authjwt "github.com/Ithildur/EiluneKit/auth/jwt"
+	authstore "github.com/Ithildur/EiluneKit/auth/store"
+	"github.com/go-chi/chi/v5"
+)
 
-authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
-	LoginAuthenticator: login,
-})
-if err != nil {
-	return err
-}
+func main() {
+	manager, err := authjwt.New(os.Getenv("SIGNING_KEY"), authstore.NewMemoryStore())
+	if err != nil {
+		log.Fatal(err)
+	}
+	login, err := auth.NewStaticPassword("dashboard-admin", os.Getenv("ADMIN_PASSWORD"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	handler, err := authhttp.NewHandler(manager, authhttp.Options{LoginAuthenticator: login})
+	if err != nil {
+		log.Fatal(err)
+	}
 
-if err := authHandler.Register(r); err != nil {
-	return err
+	r := chi.NewRouter()
+	if err := handler.Register(r); err != nil {
+		log.Fatal(err)
+	}
+	server := &http.Server{Addr: "127.0.0.1:18080", Handler: r, ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(server.ListenAndServe())
 }
 ```
 
-固定口令认证会忽略请求中的 username；密码匹配时返回配置的 user ID。`POST /auth/login` 仍必须提供 `persistence`，取值为 `session` 或 `persistent`。
+签名密钥去除首尾空白后至少要有 32 字节。以下命令用 OpenSSL 生成临时密钥，示例口令仅供本机演示。
 
-该组合使用单进程内 session store；多实例之间不共享 session，进程重启后 session 会失效。
-
-两种内置会话存储默认每个用户最多保留 255 个未过期会话。正数指定上限，零表示不限。传入负数时，`authstore.NewMemoryStoreWithLimit` 会 panic，`redissession.NewWithLimit` 返回错误。以下示例禁用上限。
-
-```go
-memoryStore := authstore.NewMemoryStoreWithLimit(0)
-redisStore, err := redissession.NewWithLimit(client, redissession.Options{}, 0)
-if err != nil {
-	return err
-}
+```bash
+go mod tidy
+SIGNING_KEY="$(openssl rand -hex 32)" ADMIN_PASSWORD=local-demo go run .
 ```
 
-容量检查和创建原子执行。过期会话不占名额；已有会话保留，仍可刷新或吊销。用户会话已满时不能新增：直接调用返回 `authstore.ErrSessionLimitReached`，两个 auth HTTP 入口均返回普通的 `401 unauthorized` / `invalid credentials`。被拒绝的登录不会返回 token 或设置 cookie。
+在另一个终端登录。固定口令认证只校验密码，成功后使用配置的用户 ID `dashboard-admin`。
 
-内存上限作用于单个 store 实例；Redis 上限作用于配置的命名空间，所有写入方必须采用相同策略。自定义 `SessionStore` 自行负责容量策略。计数包含已保存且未过期的 session-only 会话；关闭浏览器不会吊销服务端状态。这不是全局内存配额。
+```bash
+curl -i http://127.0.0.1:18080/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"local-demo","persistence":"session"}'
+```
 
-从包文档开始：
+成功时返回 `200`、访问令牌和 CSRF 令牌，并设置两个 Cookie。刷新和退出见 [Cookie 认证](auth/http/README_CN.md#客户端会话流程)。
 
-- `http/routes/README_CN.md`：路由声明、`Blueprint`、`NewHandler` 和更底层的 `Route`/`Mount`
-- `http/middleware/README_CN.md`：请求 ID、恢复、CORS、压缩、访问日志和限制
-- [http/response/README_CN.md](http/response/README_CN.md)：JSON 错误预设、覆盖和新增业务 handler
-- `auth/http/README_CN.md`：面向 `chi` 的单用户 cookie 认证端点和 Bearer 中间件
-- `auth/rbac/http/README_CN.md`：多用户 JSON bearer 认证端点和角色 / scope 中间件
-- `postgres/README_CN.md`：GORM、pgx 连接辅助和显式 schema 迁移
-- `redis/README_CN.md`：Redis client 构造与 TLS 选项
+## 包文档
 
-## 包布局
+| 包 | 用途 |
+|---|---|
+| [`auth/http`](auth/http/README_CN.md) | Cookie 会话、Bearer 中间件和登录锁定 |
+| [`auth/rbac`](auth/rbac/README_CN.md) | 用户、角色、权限范围和 API Token |
+| [`auth/rbac/http`](auth/rbac/http/README_CN.md) | Bearer 登录、令牌轮换和授权 |
+| [`auth/passkey`](auth/passkey/README_CN.md) | WebAuthn 注册、登录和凭据存储 |
+| [`captcha`](captcha/README_CN.md) | Cap、Turnstile 和 reCAPTCHA 验证 |
+| [`http/routes`](http/routes/README_CN.md) | 强类型 Blueprint、路由和 OpenAPI 3.1 生成 |
+| [`http/middleware`](http/middleware/README_CN.md) | CORS、压缩、日志、异常恢复和请求限制 |
+| [`http/response`](http/response/README_CN.md) | JSON 响应与错误处理 |
+| [`http/static`](http/static/README_CN.md) | 静态文件和 SPA 路由 |
+| [`postgres`](postgres/README_CN.md) | pgx、GORM 和数据库迁移 |
+| [`redis`](redis/README_CN.md) | Redis 客户端、TLS 和会话存储 |
+| [`logging`](logging/README_CN.md) | 基于 slog 的结构化日志 |
 
-- `auth`：通用 principal 辅助、与传输层无关的认证 service、凭据接口、固定密码辅助和登录锁定基础能力
-- `auth/rbac`：多用户认证 service、principal 加载、角色策略、登录锁定、API token 和审计 hook 契约
-- `auth/http`：默认 session auth handler、Bearer 中间件、登录限流、可选登录锁定和会话吊销端点
-- `auth/rbac/http`：JSON bearer 认证 handler 和 RBAC 中间件
-- `auth/jwt`：由 `auth/store` 支撑的 access / refresh JWT 签发与校验
-- `auth/session`：cookie 与 CSRF 辅助
-- `auth/store`：session / token 状态接口与 memory store
-- `auth/store/redissession`：Redis 版认证 session store
-- [`captcha`](captcha/README_CN.md)：Cap、Turnstile 和 reCAPTCHA token 验证
-- `captcha/http`：可选 CAPTCHA 中间件及内置登录保护
-- `http/decoder`：JSON 请求解码辅助
-- `http/middleware`：请求 ID、恢复、CORS、压缩、RequireJSONBody、访问日志和限制
-- `http/response`：JSON 写入函数和可选错误 handler
-- `http/routes`：声明式路由、请求与响应契约和运行时挂载
-- `http/static`：静态文件与 SPA 挂载辅助
-- `postgres/dbtypes`：薄数据库类型别名
-- `postgres/gorm`：Postgres DSN 与 `*gorm.DB` 辅助
-- `postgres/migration`：基于 Goose 的 Postgres 迁移执行与 schema 版本检查
-- `postgres/pgx`：Postgres DSN 与 `*pgxpool.Pool` 辅助
-- `redis`：Redis 客户端辅助
-- `logging`：基于 `slog` 的日志辅助
-- `appdir`：应用 home 目录发现
-- `contextutil`：context 与超时辅助
-- `clientip`：客户端 IP 提取辅助
-- `tools/openapi`：可选的 OpenAPI 3.1 生成与校验
+使用发布版时，请在对应的 Git tag 下查阅文档。要运行 `main` 分支的示例，可执行 `go get github.com/Ithildur/EiluneKit@main`。
 
-## 文档
+HTTP 服务也可接入[应用自己的认证中间件](http/routes/README_CN.md#应用认证接入)。使用挂载时的同一组路由，单独运行 [`tools/openapi`](http/routes/README_CN.md#openapi-31) 即可生成 OpenAPI 契约。
 
-- `auth/rbac/README.md`
-- `auth/rbac/README_CN.md`
-- `auth/http/README.md`
-- `auth/http/README_CN.md`
-- `auth/rbac/http/README.md`
-- `auth/rbac/http/README_CN.md`
-- `http/routes/README.md`
-- `http/routes/README_CN.md`
-- `http/middleware/README.md`
-- `http/middleware/README_CN.md`
-- `http/response/README.md`
-- `http/response/README_CN.md`
-- `postgres/README.md`
-- `postgres/README_CN.md`
-- `redis/README.md`
-- `redis/README_CN.md`
-- `SECURITY.md`
-- `SECURITY_CN.md`
+## 会话容量
+
+内存会话由单个进程持有，重启后失效。多实例部署可使用 [Redis 会话存储](redis/README_CN.md#会话存储)，共享命名空间的写入方必须采用相同的容量策略。
+
+两种内置存储默认每个用户最多保留 255 个未过期会话。用 `authstore.NewMemoryStoreWithLimit` 或 `redissession.NewWithLimit` 指定上限，零表示不限。负数会使前者 panic，后者返回错误。自定义 `SessionStore` 自行决定容量策略。
+
+容量检查与创建原子执行。达到上限时，已有会话仍可刷新或吊销，新建会话返回 `authstore.ErrSessionLimitReached`。两个内置 HTTP 适配器均返回 `401 unauthorized` 和 `invalid credentials`，不签发令牌或设置 Cookie。关闭浏览器不会吊销服务端会话，未过期的临时会话仍占用名额。
 
 ## 开发
 
-在仓库根目录运行测试：
-
-```bash
-go test ./...
-```
+在仓库根目录运行 `go test ./...`。
 
 ## 许可证
 
-MIT。见 `LICENSE`。
+[MIT](LICENSE)。
