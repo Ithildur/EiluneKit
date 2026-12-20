@@ -11,6 +11,8 @@ import (
 
 type schemaAlias interface{ JSONSchemaAlias() any }
 type propertyAlias interface{ JSONSchemaProperty(string) any }
+type schemaProvider interface{ JSONSchema() *jsonschema.Schema }
+type schemaExtender interface{ JSONSchemaExtend(*jsonschema.Schema) }
 
 // A schema alias describes the JSON value. A pointer to it can still encode as null.
 // Schema 别名描述 JSON 值，指向它的指针仍可编码为 null。
@@ -68,6 +70,9 @@ func applyPointerTypes(t reflect.Type, root *jsonschema.Schema) {
 			s = value
 		} else if pointer {
 			ref = &jsonschema.Schema{AnyOf: []*jsonschema.Schema{ref, {Type: "null"}}}
+		}
+		if t.Implements(reflect.TypeFor[schemaProvider]()) {
+			return ref
 		}
 		if name, ok := strings.CutPrefix(s.Ref, "#/$defs/"); ok {
 			s = root.Definitions[name]

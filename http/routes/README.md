@@ -282,6 +282,8 @@ spec, err := openapi.Generate(routeList, openapi.Options{
 
 Each operation requires an explicit, globally unique `OperationID` and at least one response. `Blueprint` infers parameters, JSON request bodies, success and error responses from tags and handler signatures. `default` only affects binding. Add security and other responses through route options. Named `SchemaOf` values become stable components.
 
+JSON v2 encodes `[N]byte` as a Base64 string by default. OpenAPI uses `type: string` with `contentEncoding: base64` for this encoding. For a custom codec, describe the JSON representation with `JSONSchemaAlias()` or supply the complete schema with `JSONSchema() *jsonschema.Schema`. Use `JSONSchemaExtend(*jsonschema.Schema)` to customize an inferred schema.
+
 Pointer types allow JSON `null`. A field such as `Name *string` can be required and still allow `null`. Use `omitempty` or `omitzero` to make the field optional. An explicit `jsonschema:"nullable"` also allows `null`. If `JSONSchemaProperty(name string) any` returns a non-nil value, its type determines the property schema, including nullability. For embedded fields, this method belongs to the struct that declares the field.
 
 Use `JSONSchemaAlias() any` to describe the encoded type, including when nested. For example, a quantity encoded as a decimal string can return `""`. The schema generator may handle `json:",embed"`, shadowed fields or nil embedded pointers differently from JSON v2. For a fixed set of fields, return a flat struct matching the JSON object.

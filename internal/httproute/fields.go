@@ -2,10 +2,32 @@ package httproute
 
 import (
 	"cmp"
+	"encoding"
+	"encoding/json/v2"
 	"reflect"
 	"slices"
 	"strings"
 )
+
+// HasJSONEncoder checks the pointer method set used by JSON v2.
+// HasJSONEncoder 检查 JSON v2 编码时使用的指针方法集。
+func HasJSONEncoder(ptr any) bool {
+	switch ptr.(type) {
+	case json.Marshaler, json.MarshalerTo, encoding.TextMarshaler, encoding.TextAppender:
+		return true
+	}
+	return false
+}
+
+// HasJSONDecoder checks the pointer method set used by JSON v2.
+// HasJSONDecoder 检查 JSON v2 解码时使用的指针方法集。
+func HasJSONDecoder(ptr any) bool {
+	switch ptr.(type) {
+	case json.Unmarshaler, json.UnmarshalerFrom, encoding.TextUnmarshaler:
+		return true
+	}
+	return false
+}
 
 // JSONField identifies a member of a JSON object.
 // JSONField 表示 JSON 对象的成员。

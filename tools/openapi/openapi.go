@@ -86,11 +86,10 @@ type builder struct {
 	componentJSON   map[string]string
 	securitySchemes map[string]routes.SecurityScheme
 	operationIDs    map[string]struct{}
-	reflector       *jsonschema.Reflector
 }
 
 func newBuilder(routeList []routes.Route) *builder {
-	b := &builder{
+	return &builder{
 		routes:          routeList,
 		componentNames:  make(map[reflect.Type]string),
 		componentTypes:  make(map[string]reflect.Type),
@@ -99,17 +98,6 @@ func newBuilder(routeList []routes.Route) *builder {
 		securitySchemes: make(map[string]routes.SecurityScheme),
 		operationIDs:    make(map[string]struct{}),
 	}
-	b.reflector = &jsonschema.Reflector{
-		Anonymous: true,
-		Namer:     b.schemaName,
-		Mapper: func(t reflect.Type) *jsonschema.Schema {
-			if t == reflect.TypeFor[uuid.UUID]() {
-				return &jsonschema.Schema{Type: "string", Format: "uuid"}
-			}
-			return nil
-		},
-	}
-	return b
 }
 
 func (b *builder) build(opts Options) (*openapi3.T, error) {
@@ -668,9 +656,46 @@ func (b *builder) reflectSchema(ref routes.SchemaRef) (schema *jsonschema.Schema
 		}
 		b.componentTypes[ref.Name] = wire
 	}
-	schema = b.reflector.ReflectFromType(wire)
+	defs := make(jsonschema.Definitions)
+	r := jsonschema.Reflector{Anonymous: true, Namer: b.schemaName, Mapper: b.schemaMapper(defs)}
+	schema = r.ReflectFromType(wire)
+	for name, def := range defs {
+		if schema.Definitions[name] != nil {
+			return nil, false, fmt.Errorf("schema component %q has conflicting definitions", name)
+		}
+		schema.Definitions[name] = def
+	}
 	applyPointerTypes(wire, schema)
 	return schema, nullable, nil
+}
+
+// The reflector inlines mapped types, bypassing named definitions and schema hooks.
+// 反射器会内联映射结果，跳过具名定义和自定义 schema 方法。
+func (b *builder) schemaMapper(defs jsonschema.Definitions) func(reflect.Type) *jsonschema.Schema {
+	return func(t reflect.Type) *jsonschema.Schema {
+		if t == reflect.TypeFor[uuid.UUID]() {
+			return &jsonschema.Schema{Type: "string", Format: "uuid"}
+		}
+		if t.Kind() != reflect.Array || t.Elem() != reflect.TypeFor[byte]() {
+			return nil
+		}
+		ptr := reflect.Zero(reflect.PointerTo(t)).Interface()
+		if t.Implements(reflect.TypeFor[schemaProvider]()) || httproute.HasJSONEncoder(ptr) || httproute.HasJSONDecoder(ptr) {
+			return nil
+		}
+		name := b.schemaName(t)
+		if defs[name] == nil {
+			s := &jsonschema.Schema{Type: "string", ContentEncoding: "base64"}
+			if name == "" {
+				return s
+			}
+			if ext, ok := reflect.TypeAssert[schemaExtender](reflect.Zero(t)); ok {
+				ext.JSONSchemaExtend(s)
+			}
+			defs[name] = s
+		}
+		return &jsonschema.Schema{Ref: "#/$defs/" + name}
+	}
 }
 
 func (b *builder) addSchemaComponent(name string, schema *openapi3.SchemaRef) error {

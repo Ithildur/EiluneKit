@@ -180,10 +180,28 @@ func TestGenerateSchemaAliases(t *testing.T) {
 	}
 }
 
+type octets [3]byte
+
+func (v octets) MarshalJSON() ([]byte, error) {
+	return json.Marshal([3]int{int(v[0]), int(v[1]), int(v[2])})
+}
+
+type versionHeader [3]byte
+
+func (versionHeader) JSONSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{Type: "array", Items: &jsonschema.Schema{Type: "integer", Maximum: "255"}}
+}
+
+type checksum [4]byte
+
+func (checksum) JSONSchemaExtend(s *jsonschema.Schema) { s.Description = "Checksum" }
+
 func TestGenerateResponseHeadersWithSchemaAlias(t *testing.T) {
 	type usage struct {
-		Bytes decimalQuantity `json:"bytes"`
-		Count int             `json:"count"`
+		Bytes    decimalQuantity `json:"bytes"`
+		Count    int             `json:"count"`
+		Checksum checksum        `json:"checksum"`
+		Parts    [2]*octets      `json:"parts"`
 	}
 	route := routes.Route{
 		Method: http.MethodGet, Path: "/usage", OperationID: "getUsage",
@@ -193,6 +211,8 @@ func TestGenerateResponseHeadersWithSchemaAlias(t *testing.T) {
 			Headers: map[string]routes.Header{
 				"X-Bytes":      {Required: true, Description: "Byte quantity", Schema: routes.SchemaOf[decimalQuantity]("DecimalQuantity")},
 				"X-Request-ID": {Schema: routes.SchemaOf[string]("")},
+				"X-Checksum":   {Schema: routes.SchemaOf[checksum]("Checksum")},
+				"X-Version":    {Schema: routes.SchemaOf[versionHeader]("")},
 			},
 		}},
 	}
@@ -209,7 +229,10 @@ func TestGenerateResponseHeadersWithSchemaAlias(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := json.Marshal(usage{Bytes: decimalQuantity(^uint64(0)), Count: 1})
+	wire, err := json.Marshal(usage{
+		Bytes: decimalQuantity(^uint64(0)), Count: 1,
+		Parts: [2]*octets{{1, 2, 3}, nil},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,6 +247,19 @@ func TestGenerateResponseHeadersWithSchemaAlias(t *testing.T) {
 	}
 	if !schema.Properties["bytes"].Value.Type.Is("string") || !schema.Properties["count"].Value.Type.Is("integer") {
 		t.Fatalf("custom or default type mapping is incorrect: %s", payload)
+	}
+	sum := response.Headers["X-Checksum"].Value.Schema
+	if sum.Ref != "#/components/schemas/Checksum" || schema.Properties["checksum"].Ref != sum.Ref ||
+		sum.Value.ContentEncoding != "base64" || sum.Value.Description != "Checksum" {
+		t.Fatal("header and body must share the extended Base64 schema")
+	}
+	version := response.Headers["X-Version"].Value.Schema.Value
+	if version.VisitJSON([]any{1.0, 2.0, 3.0}) != nil || version.VisitJSON([]any{1.0, 2.0, 256.0}) == nil {
+		t.Fatal("explicit version header schema was lost")
+	}
+	part := schema.Properties["parts"].Value.Items.Value
+	if part.VisitJSON("AQID") == nil || part.VisitJSON([]any{1.0, 2.0}) == nil {
+		t.Fatal("each part must contain three octets")
 	}
 	header := response.Headers["X-Bytes"].Value
 	if !header.Required || header.Description != "Byte quantity" || header.Schema.Ref != "#/components/schemas/DecimalQuantity" || !header.Schema.Value.Type.Is("string") {

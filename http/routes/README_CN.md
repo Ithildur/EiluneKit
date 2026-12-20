@@ -282,6 +282,8 @@ spec, err := openapi.Generate(routeList, openapi.Options{
 
 每个 operation 都需要显式指定全局唯一的 `OperationID`，并声明至少一个响应。`Blueprint` 自动从标签和函数签名推导参数、JSON 请求体、成功及错误响应。`default` 只在绑定时生效。用路由选项补充安全方案和其他响应。具名 `SchemaOf` 会生成稳定的 component。
 
+JSON v2 默认将 `[N]byte` 编码为 Base64 字符串。OpenAPI 用 `type: string` 和 `contentEncoding: base64` 描述这种编码。使用自定义编解码器时，可通过 `JSONSchemaAlias()` 指定实际的 JSON 类型，或用 `JSONSchema() *jsonschema.Schema` 提供完整的 schema。要调整自动推导的 schema，可实现 `JSONSchemaExtend(*jsonschema.Schema)`。
+
 指针类型允许 JSON `null`。例如，`Name *string` 可以是必填字段，同时允许值为 `null`。使用 `omitempty` 或 `omitzero` 将字段标为可选。显式声明 `jsonschema:"nullable"` 也允许 `null`。如果 `JSONSchemaProperty(name string) any` 返回非 nil 值，属性的 schema 和可空性由该值的类型决定。嵌入字段使用声明该字段的结构体上的方法。
 
 用 `JSONSchemaAlias() any` 声明编码后的类型，嵌套使用时也生效。比如，编码为十进制字符串的数量类型可返回 `""`。schema 生成器对 `json:",embed"`、字段遮蔽或嵌入指针为 nil 的处理可能与 JSON v2 不同。字段集合固定时，可返回与实际 JSON 对象一致的扁平结构体。

@@ -1,7 +1,6 @@
 package routes
 
 import (
-	"encoding"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -14,7 +13,7 @@ import (
 func (p *inputPlan) compileBody(req reflect.Value, fields []reflect.StructField) (reflect.Type, error) {
 	body := req.Type()
 	if len(p.fields) != 0 {
-		if customJSONDecoder(req.Addr().Interface()) {
+		if httproute.HasJSONDecoder(req.Addr().Interface()) {
 			return nil, errors.New("custom request decoding requires a JSON-only model")
 		}
 		// Only mixed requests need a separate body type and a field mapping.
@@ -25,23 +24,7 @@ func (p *inputPlan) compileBody(req reflect.Value, fields []reflect.StructField)
 		}
 		body = reflect.StructOf(fields)
 	}
-	return body, checkJSONModel(body, customJSONDecoder)
-}
-
-func customJSONDecoder(ptr any) bool {
-	switch ptr.(type) {
-	case json.Unmarshaler, json.UnmarshalerFrom, encoding.TextUnmarshaler:
-		return true
-	}
-	return false
-}
-
-func customJSONEncoder(ptr any) bool {
-	switch ptr.(type) {
-	case json.Marshaler, json.MarshalerTo, encoding.TextMarshaler, encoding.TextAppender:
-		return true
-	}
-	return false
+	return body, checkJSONModel(body, httproute.HasJSONDecoder)
 }
 
 // Check each reachable JSON type once, stopping at custom codecs.
@@ -73,7 +56,7 @@ func checkJSONModel(root reflect.Type, custom func(any) bool) error {
 		case reflect.Struct:
 			// Probe field names with JSON v2 only when it won't call a custom decoder.
 			// 仅在不会调用自定义解码器时，用 JSON v2 检查字段名。
-			if !customJSONDecoder(ptr) {
+			if !httproute.HasJSONDecoder(ptr) {
 				if err := json.Unmarshal([]byte("{}"), reflect.New(t).Interface()); err != nil {
 					return err
 				}

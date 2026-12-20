@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Ithildur/EiluneKit/http/response"
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
 type httpError struct {
@@ -73,7 +74,7 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 	if err != nil {
 		panic(fmt.Sprintf("routes: %s %s: %v", method, path, err))
 	}
-	if err := checkJSONModel(reflect.TypeFor[Resp](), customJSONEncoder); err != nil {
+	if err := checkJSONModel(reflect.TypeFor[Resp](), httproute.HasJSONEncoder); err != nil {
 		panic(fmt.Sprintf("routes: %s %s: response: %v", method, path, err))
 	}
 	route.addErrorResponses(&input)
