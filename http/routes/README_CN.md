@@ -125,7 +125,7 @@ handler, err := routes.NewHandler(routeList, routes.HandlerOptions{})
 - 请求头名称必须是合法的 HTTP token。`header:"Host"` 读取 `Request.Host`。注册时禁止用 `header` 标签声明 OpenAPI 保留的 `Accept`、`Authorization` 和 `Content-Type`。可通过 `routes.HTTP(ctx).Request.Header` 或中间件读取这些请求头。
 - JSON 请求和响应中的时长需要明确单位。注册时拒绝直接使用 `time.Duration`。可使用 `TimeoutMS int64` 这样的整数字段，或自定义 JSON 编码或解码的类型。
 - 有 `json` 字段时必须提交非 null 的 `application/json` 请求体。字段名区分大小写，未知字段忽略，缺失字段取零值。请求体不能覆盖其他来源的字段。按需用 `LimitBody` 限制大小。
-- 纯 JSON 请求直接解码到请求类型。参数绑定和混合请求按预先记录的字段索引用反射赋值。参数或 JSON 错误返回 400，超出配置的大小限制返回 413，媒体类型错误返回 415。
+- 纯 JSON 请求直接解码到请求类型。参数绑定和混合请求按预先记录的字段索引用反射赋值。默认情况下，参数或 JSON 错误返回 400，超出配置的大小限制返回 413，媒体类型错误返回 415。
 
 用 `struct{}` 表示空输入或空输出。请求类型为 `struct{}` 时无需绑定参数。响应类型为 `struct{}` 时成功默认返回 204 空响应，其他类型默认返回 200 JSON。OpenAPI 使用相同的状态码和响应体。
 
@@ -164,6 +164,42 @@ if errors.Is(err, ErrItemNotFound) {
 强类型端点自动在 OpenAPI 中声明 `4XX` 和 `5XX`，共用 `response.ErrorResponse` 结构。上例的 404 默认由 `4XX` 覆盖。要在文档中单独列出 404，可添加 `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`。具体状态码优先于范围，文档选项不改变实际响应。
 
 对于强类型 HEAD 端点，OpenAPI 保留响应描述和响应头，省略所有响应体，包括显式声明的响应体。
+
+### 请求绑定错误
+
+用 `DefaultBindingErrorMapper` 为 Blueprint 设置默认映射，用 `MapBindingError` 在单个强类型端点覆盖。`Include` 和 `Add` 保留路由已有的映射。返回 `routes.Error` 自定义响应，返回 `nil` 使用框架内置响应。要复用默认映射，像下面这样显式调用它。
+
+```go
+mapBindingError := func(_ *http.Request, f routes.BindingFailure) error {
+	if f.Kind == routes.InvalidParameter && f.Source == routes.ParameterPath && f.Name == "id" {
+		return routes.Error(422, "invalid_id", "Invalid item ID")
+	}
+	return nil
+}
+api := routes.NewBlueprint(routes.DefaultBindingErrorMapper(mapBindingError))
+api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
+	routes.Use(middleware.LimitBody(1<<20)),
+	routes.MapBindingError(func(r *http.Request, f routes.BindingFailure) error {
+		if f.Kind == routes.InvalidJSON {
+			return routes.Error(400, "bad_payload", "Invalid request body")
+		}
+		return mapBindingError(r, f)
+	}),
+)
+```
+
+`BindingJSON` 仅标识 JSON 请求体，不能用于 OpenAPI 的 `Parameter.In`。`BindingFailure.Err` 保留可用的底层错误，可能包含敏感输入。整段查询串或请求体出错时 `Name` 为空。
+
+| 错误类别 `Kind` | 来源 `Source` | 内置响应 |
+|---|---|---|
+| `InvalidQuery`（查询串格式错误） | `ParameterQuery` | 400 `invalid_query` |
+| `MissingParameter`（缺少必填参数）、`RepeatedParameter`（重复参数） | `ParameterQuery`、`ParameterHeader` | 400 `invalid_parameter` |
+| `InvalidParameter`（转换失败） | `ParameterPath`、`ParameterQuery`、`ParameterHeader` | 400 `invalid_parameter` |
+| `InvalidJSON`（含缺少请求体或值为 null） | `BindingJSON` | 400 `invalid_json` |
+| `UnsupportedMediaType`（媒体类型不支持） | `BindingJSON` | 415 `unsupported_media_type` |
+| `BodyTooLarge`（请求体超限） | `BindingJSON` | 413 `body_too_large` |
+
+绑定遇到首个错误就停止，不调用业务处理函数。声明了查询参数时先解析查询串，再按结构体字段顺序绑定参数，随后检查请求体是否存在、媒体类型是否匹配，最后在配置的大小限制内解码。中间件或认证提前返回的响应不经过此回调。
 
 ### 访问 HTTP 请求和响应
 
@@ -205,9 +241,9 @@ api.Add(routes.Route{
 
 用 `r.PathValue(name)` 读取路径参数。生成 OpenAPI 时需显式声明端点路径参数，通配符路由暂不支持生成 OpenAPI。
 
-`NewBlueprintLegacy()` 和 `BlueprintLegacy` 已弃用。已有处理函数仍可按最终路径顺序接收最多 15 个字符串位置参数，包括前缀参数和 `*`。具名参数默认为必填字符串，可用 `routes.Parameters` 覆盖。两种蓝图均支持 `Include`。
+`NewBlueprintLegacy()`、`BlueprintLegacy` 及其处理函数注册方法、`routes.HandlerFunc` 约束均已弃用。已有处理函数仍可按最终路径顺序接收最多 15 个字符串位置参数，包括前缀参数和 `*`。具名参数默认为必填字符串，可用 `routes.Parameters` 覆盖。两种蓝图均支持 `Include`。
 
-`Blueprint.Routes()` 和 `RoutesAt()` 返回拥有所有权的 `[]routes.Route` 副本。挂载和契约生成应使用同一组最终路由。原生 HTTP 处理函数的动态前缀参数默认为必填字符串，显式元数据优先。
+`Blueprint.Routes()` 和 `RoutesAt()` 返回拥有所有权的 `[]routes.Route` 副本。对副本应用 `routes.Status` 或 `routes.MapBindingError` 不影响原路由。修改状态码会替换自动推导的成功响应，保留显式声明的响应。挂载和契约生成应使用同一组最终路由。原生 HTTP 处理函数的动态前缀参数默认为必填字符串，显式元数据优先。
 
 在启动阶段完成 Blueprint 构建和挂载，开始服务后不再修改路由或中间件配置。同一个 Blueprint 可以挂载到不同前缀，每次挂载的参数绑定相互独立。异步任务应显式接收需要的参数值，不要在路由返回后访问 chi 的路由 context 或继续使用 `ResponseWriter`。
 

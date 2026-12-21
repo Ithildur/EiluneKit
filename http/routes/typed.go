@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -55,6 +56,11 @@ func Status(status int) RouteOption {
 			panic(fmt.Sprintf("routes: %s %s: invalid success status %d", r.Method, r.Path, status))
 		}
 		h.status = status
+		// During registration, finalize only after all response options have run.
+		// 注册期间要等所有响应选项生效后再生成契约。
+		if h.responseType != nil {
+			h.finalizeResponses(r)
+		}
 	}
 }
 
@@ -74,55 +80,52 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 	if err != nil {
 		panic(fmt.Sprintf("routes: %s %s: %v", method, path, err))
 	}
-	if err := checkJSONModel(reflect.TypeFor[Resp](), httproute.HasJSONEncoder); err != nil {
+	result := reflect.TypeFor[Resp]()
+	if err := checkJSONModel(result, httproute.HasJSONEncoder); err != nil {
 		panic(fmt.Sprintf("routes: %s %s: response: %v", method, path, err))
 	}
 	route.addErrorResponses(&input)
-	handler := &modelHandler{paths: input.paths}
-	route.Handler = handler
-	applyOptions(&route, opts)
-	// Options may supply response maps shared by several endpoints.
-	// 选项提供的响应映射可能由多个端点共享。
-	owned := route.Clone()
-	status, emptyResult := owned.finalizeResponses(handler.status, SchemaOf[Resp](""))
-
-	handler.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
-		req := defaults
-		if len(input.fields) != 0 && !input.readParams(w, r, reflect.ValueOf(&req).Elem()) {
-			return
+	empty := result == reflect.TypeFor[struct{}]()
+	handler := &modelHandler{paths: input.paths, status: http.StatusOK}
+	if empty {
+		handler.status = http.StatusNoContent
+	}
+	// Options may clone the route. The shared function must use the serving copy's options.
+	// 路由选项可能复制路由，共享函数必须使用当前副本的配置。
+	handler.serve = func(w http.ResponseWriter, r *http.Request, cfg modelOptions) error {
+		req, failure := input.bind(r, defaults)
+		if failure != nil {
+			return failure.responseError(r, cfg.mapBindingError)
 		}
-		if input.bodyPtr != nil {
-			var ok bool
-			req, ok = input.readJSON(w, r, req)
-			if !ok {
-				return
-			}
-		}
-		ctx := &handlerContext{Context: r.Context(), Request: r, status: status, emptyResult: emptyResult}
+		ctx := &handlerContext{Context: r.Context(), Request: r, status: cfg.status, emptyResult: empty}
 		out, err := fn(ctx, req)
 		if err != nil {
-			writeHandlerError(w, err)
-			return
+			return err
 		}
 		if len(ctx.header) != 0 {
 			w = &successWriter{ResponseWriter: w, header: ctx.header}
 		}
 		if withoutBody(ctx.status) {
 			w.WriteHeader(ctx.status)
-			return
+			return nil
 		}
 		response.WriteJSON(w, ctx.status, out)
+		return nil
 	}
+	route.Handler = handler
+	applyOptions(&route, opts)
+	owned := route.Clone()
+	if h, ok := owned.Handler.(*modelHandler); ok {
+		handler = h
+	}
+	handler.responseType = result
+	handler.finalizeResponses(&owned)
 	b.addOwned(owned)
 }
 
-func (r *Route) finalizeResponses(status int, result SchemaRef) (int, bool) {
-	empty := result.Type == reflect.TypeFor[struct{}]()
-	if status == 0 && empty {
-		status = http.StatusNoContent
-	}
-	status = cmp.Or(status, http.StatusOK)
-	if withoutBody(status) && !empty {
+func (h *modelHandler) finalizeResponses(r *Route) {
+	status := h.status
+	if withoutBody(status) && h.responseType != reflect.TypeFor[struct{}]() {
 		panic(fmt.Sprintf("routes: %s %s: status %d requires a struct{} result", r.Method, r.Path, status))
 	}
 	// Middleware can send additional responses independently of the handler result.
@@ -141,18 +144,33 @@ func (r *Route) finalizeResponses(status int, result SchemaRef) (int, bool) {
 			r.Responses[code] = resp
 		}
 	}
-	noBody := head || withoutBody(status)
-	declared, explicit := r.Responses[strconv.Itoa(status)]
-	description := cmp.Or(http.StatusText(status), "Success")
-	switch {
-	case explicit && !noBody && len(declared.Content) == 0:
-		panic(fmt.Sprintf("routes: %s %s: status %d requires a response body", r.Method, r.Path, status))
-	case !explicit && noBody:
-		EmptyResponse(status, description)(r)
-	case !explicit:
-		JSONResponse(status, description, result)(r)
+	if prev := h.inferredStatus; prev != 0 {
+		// Callers can also edit Responses directly on a route copy.
+		// 调用方也可以直接修改路由副本的 Responses。
+		code := strconv.Itoa(prev)
+		old, inferred := r.Responses[code], h.successResponse(prev, head)
+		if old.Description == inferred.Description && len(old.Headers) == 0 && maps.Equal(old.Content, inferred.Content) {
+			delete(r.Responses, code)
+		}
+		h.inferredStatus = 0
 	}
-	return status, empty
+	code := strconv.Itoa(status)
+	if declared, ok := r.Responses[code]; ok {
+		if !head && !withoutBody(status) && len(declared.Content) == 0 {
+			panic(fmt.Sprintf("routes: %s %s: status %d requires a response body", r.Method, r.Path, status))
+		}
+		return
+	}
+	Respond(code, h.successResponse(status, head))(r)
+	h.inferredStatus = status
+}
+
+func (h *modelHandler) successResponse(status int, head bool) Response {
+	resp := Response{Description: cmp.Or(http.StatusText(status), "Success")}
+	if !head && !withoutBody(status) {
+		resp.Content = Content{jsonMediaType: {Type: h.responseType}}
+	}
+	return resp
 }
 
 func (r *Route) addErrorResponses(input *inputPlan) {
@@ -204,9 +222,22 @@ func (b *Blueprint) Delete[Req, Resp any](path, summary string, fn func(context.
 }
 
 type modelHandler struct {
-	http.HandlerFunc
-	paths  []string
-	status int
+	modelOptions
+	paths          []string
+	serve          func(http.ResponseWriter, *http.Request, modelOptions) error
+	responseType   reflect.Type
+	inferredStatus int
+}
+
+type modelOptions struct {
+	status          int
+	mapBindingError BindingErrorMapper
+}
+
+func (h *modelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := h.serve(w, r, h.modelOptions); err != nil {
+		writeHandlerError(w, err)
+	}
 }
 
 func (h *modelHandler) bindPath(path string) (http.HandlerFunc, error) {
@@ -217,5 +248,5 @@ func (h *modelHandler) bindPath(path string) (http.HandlerFunc, error) {
 	if err := checkPathParams(names, h.paths); err != nil {
 		return nil, err
 	}
-	return h.HandlerFunc, nil
+	return h.ServeHTTP, nil
 }

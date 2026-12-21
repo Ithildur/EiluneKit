@@ -21,10 +21,11 @@ type blueprint struct {
 type BlueprintOption func(*routeDefaults)
 
 type routeDefaults struct {
-	tags       []string
-	auth       AuthRequirement
-	hasAuth    bool
-	middleware []Middleware
+	tags            []string
+	auth            AuthRequirement
+	hasAuth         bool
+	middleware      []Middleware
+	mapBindingError BindingErrorMapper
 }
 
 // DefaultTags prepends tags to routes added to a Blueprint.
@@ -168,6 +169,9 @@ func (b *blueprint) withDefaults(route Route) Route {
 	}
 	if len(b.defaults.middleware) > 0 {
 		route.Middleware = slices.Concat(b.defaults.middleware, route.Middleware)
+	}
+	if h, ok := route.Handler.(*modelHandler); ok && h.mapBindingError == nil {
+		h.mapBindingError = b.defaults.mapBindingError
 	}
 	return route
 }

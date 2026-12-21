@@ -30,6 +30,9 @@ func NewBlueprintLegacy(opts ...BlueprintOption) *BlueprintLegacy {
 // 带额外 string 参数的 handler 会为具名 path 参数推导必填 string 元数据。
 // 显式声明的 path 参数元数据优先。
 // fn 为 nil 或 path 不符合端点路径语法时 panic。
+//
+// Deprecated: Use [Blueprint.Handle] for typed endpoints or [Route.Handler] for direct HTTP access.
+// 已弃用。强类型端点使用 [Blueprint.Handle]，原生 HTTP 处理函数使用 [Route.Handler]。
 func (b *BlueprintLegacy) Handle[H HandlerFunc](method, path, summary string, fn H, opts ...RouteOption) {
 	route := Route{
 		Method:  method,
@@ -46,30 +49,45 @@ func (b *BlueprintLegacy) Handle[H HandlerFunc](method, path, summary string, fn
 
 // Get adds a GET route.
 // Get 添加 GET 路由。
+//
+// Deprecated: Use [Blueprint.Get] for typed endpoints or [Route.Handler] for direct HTTP access.
+// 已弃用。强类型端点使用 [Blueprint.Get]，原生 HTTP 处理函数使用 [Route.Handler]。
 func (b *BlueprintLegacy) Get[H HandlerFunc](path, summary string, fn H, opts ...RouteOption) {
 	b.Handle(http.MethodGet, path, summary, fn, opts...)
 }
 
 // Post adds a POST route.
 // Post 添加 POST 路由。
+//
+// Deprecated: Use [Blueprint.Post] for typed endpoints or [Route.Handler] for direct HTTP access.
+// 已弃用。强类型端点使用 [Blueprint.Post]，原生 HTTP 处理函数使用 [Route.Handler]。
 func (b *BlueprintLegacy) Post[H HandlerFunc](path, summary string, fn H, opts ...RouteOption) {
 	b.Handle(http.MethodPost, path, summary, fn, opts...)
 }
 
 // Put adds a PUT route.
 // Put 添加 PUT 路由。
+//
+// Deprecated: Use [Blueprint.Put] for typed endpoints or [Route.Handler] for direct HTTP access.
+// 已弃用。强类型端点使用 [Blueprint.Put]，原生 HTTP 处理函数使用 [Route.Handler]。
 func (b *BlueprintLegacy) Put[H HandlerFunc](path, summary string, fn H, opts ...RouteOption) {
 	b.Handle(http.MethodPut, path, summary, fn, opts...)
 }
 
 // Patch adds a PATCH route.
 // Patch 添加 PATCH 路由。
+//
+// Deprecated: Use [Blueprint.Patch] for typed endpoints or [Route.Handler] for direct HTTP access.
+// 已弃用。强类型端点使用 [Blueprint.Patch]，原生 HTTP 处理函数使用 [Route.Handler]。
 func (b *BlueprintLegacy) Patch[H HandlerFunc](path, summary string, fn H, opts ...RouteOption) {
 	b.Handle(http.MethodPatch, path, summary, fn, opts...)
 }
 
 // Delete adds a DELETE route.
 // Delete 添加 DELETE 路由。
+//
+// Deprecated: Use [Blueprint.Delete] for typed endpoints or [Route.Handler] for direct HTTP access.
+// 已弃用。强类型端点使用 [Blueprint.Delete]，原生 HTTP 处理函数使用 [Route.Handler]。
 func (b *BlueprintLegacy) Delete[H HandlerFunc](path, summary string, fn H, opts ...RouteOption) {
 	b.Handle(http.MethodDelete, path, summary, fn, opts...)
 }

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Typed Blueprint endpoints can customize binding errors with `routes.DefaultBindingErrorMapper` and per-route `routes.MapBindingError`. Return `routes.Error` to set the status, code and message, or `nil` to keep the built-in response.
+
+### Fixed
+
+- Applying `routes.Status` to a copy of a typed route before mounting now updates both its HTTP success status and its OpenAPI response without changing the original route.
+
+### Deprecated
+
+- The `routes.HandlerFunc` constraint and the `Handle`, `Get`, `Post`, `Put`, `Patch` and `Delete` methods of `routes.BlueprintLegacy` are deprecated. Use `routes.Blueprint` for typed handlers or `routes.Route.Handler` for direct HTTP access.
+
 ## v0.5.0 - 2026-12-20
 
 ### Breaking

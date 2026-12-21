@@ -12,7 +12,6 @@ import (
 	"uuid"
 
 	"github.com/Ithildur/EiluneKit/http/decoder"
-	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
@@ -146,31 +145,32 @@ func inputParameter(f reflect.StructField, inBody bool) (Parameter, error) {
 	return param, nil
 }
 
-func (p *inputPlan) readParams(w http.ResponseWriter, r *http.Request, dst reflect.Value) bool {
+func (p *inputPlan) readParams(r *http.Request, dst reflect.Value) *BindingFailure {
 	var query url.Values
 	if p.query {
 		var err error
 		query, err = url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
-			response.WriteJSONError(w, 400, "invalid_query", "invalid query string")
-			return false
+			return &BindingFailure{Kind: InvalidQuery, Source: ParameterQuery, Err: err}
 		}
 	}
 	for _, field := range p.fields {
-		target := dst.Field(field.index)
-		if !field.read(r, query, target) {
-			response.WriteJSONError(w, 400, "invalid_parameter", "invalid "+string(field.source)+" parameter: "+field.name)
-			return false
+		if failure := field.read(r, query, dst.Field(field.index)); failure != nil {
+			return failure
 		}
 	}
-	return true
+	return nil
 }
 
-func (f *inputField) read(r *http.Request, query url.Values, dst reflect.Value) bool {
+func (f *inputField) failure(kind BindingFailureKind, err error) *BindingFailure {
+	return &BindingFailure{Kind: kind, Source: f.source, Name: f.name, Err: err}
+}
+
+func (f *inputField) read(r *http.Request, query url.Values, dst reflect.Value) *BindingFailure {
 	var values []string
 	switch f.source {
 	case ParameterPath:
-		return f.parse(dst, r.PathValue(f.name)) == nil
+		values = []string{r.PathValue(f.name)}
 	case ParameterQuery:
 		values = query[f.name]
 	case ParameterHeader:
@@ -180,50 +180,63 @@ func (f *inputField) read(r *http.Request, query url.Values, dst reflect.Value) 
 			values = []string{r.Host}
 		}
 	}
-	if len(values) == 0 {
-		return !f.required
+	switch len(values) {
+	case 0:
+		if f.required {
+			return f.failure(MissingParameter, nil)
+		}
+	case 1:
+		if err := f.parse(dst, values[0]); err != nil {
+			return f.failure(InvalidParameter, err)
+		}
+	default:
+		return f.failure(RepeatedParameter, nil)
 	}
-	return len(values) == 1 && f.parse(dst, values[0]) == nil
+	return nil
 }
 
-func (p *inputPlan) readJSON[T any](w http.ResponseWriter, r *http.Request, req T) (T, bool) {
+func (p *inputPlan) bind[T any](r *http.Request, req T) (T, *BindingFailure) {
+	if len(p.fields) != 0 {
+		if failure := p.readParams(r, reflect.ValueOf(&req).Elem()); failure != nil {
+			return req, failure
+		}
+	}
+	if p.bodyPtr == nil {
+		return req, nil
+	}
 	if !httproute.HasBody(r) {
-		writeBodyError(w, decoder.ErrInvalidJSON)
-		return req, false
+		return req, &BindingFailure{Kind: InvalidJSON, Source: BindingJSON}
 	}
 	if !decoder.IsJSON(r.Header.Get("Content-Type")) {
-		response.WriteJSONError(w, 415, "unsupported_media_type", "content-type must be application/json")
-		return req, false
+		return req, &BindingFailure{Kind: UnsupportedMediaType, Source: BindingJSON}
 	}
 	// Decode through a pointer so JSON null cannot become a zero-valued request.
 	// 通过指针解码，避免把 JSON null 当成零值请求。
 	if p.bodyFields == nil {
 		var body *T
 		if err := decoder.DecodeJSONBody(r, &body); err != nil || body == nil {
-			writeBodyError(w, err)
-			return req, false
+			return req, bodyFailure(err)
 		}
-		return *body, true
+		return *body, nil
 	}
 	value := reflect.New(p.bodyPtr)
 	if err := decoder.DecodeJSONBody(r, value.Interface()); err != nil || value.Elem().IsNil() {
-		writeBodyError(w, err)
-		return req, false
+		return req, bodyFailure(err)
 	}
 	body := value.Elem().Elem()
 	dst := reflect.ValueOf(&req).Elem()
 	for i, index := range p.bodyFields {
 		dst.Field(index).Set(body.Field(i))
 	}
-	return req, true
+	return req, nil
 }
 
-func writeBodyError(w http.ResponseWriter, err error) {
+func bodyFailure(err error) *BindingFailure {
+	kind := InvalidJSON
 	if errors.Is(err, decoder.ErrBodyTooLarge) {
-		response.WriteJSONError(w, 413, "body_too_large", "request body too large")
-		return
+		kind = BodyTooLarge
 	}
-	response.WriteJSONError(w, 400, "invalid_json", "invalid json")
+	return &BindingFailure{Kind: kind, Source: BindingJSON, Err: err}
 }
 
 func (f *inputField) parse(dst reflect.Value, raw string) error {
@@ -245,11 +258,14 @@ func (f *inputField) parse(dst reflect.Value, raw string) error {
 		return err
 	case reflect.Float32, reflect.Float64:
 		n, err := strconv.ParseFloat(raw, f.bits)
+		if err != nil {
+			return err
+		}
 		if math.IsNaN(n) || math.IsInf(n, 0) {
 			return strconv.ErrRange
 		}
 		dst.SetFloat(n)
-		return err
+		return nil
 	case reflect.Array:
 		// UUID is the only supported array. Copy directly to avoid boxing it.
 		// 只支持 UUID 数组，直接复制字节以避免装箱。

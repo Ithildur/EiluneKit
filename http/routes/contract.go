@@ -161,6 +161,9 @@ func Respond(status string, response Response) RouteOption {
 		if r.Responses == nil {
 			r.Responses = make(map[string]Response)
 		}
+		if h, ok := r.Handler.(*modelHandler); ok && h.inferredStatus != 0 && strconv.Itoa(h.inferredStatus) == status {
+			h.inferredStatus = 0
+		}
 		r.Responses[status] = response.clone()
 	}
 }

@@ -9,11 +9,13 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/Ithildur/EiluneKit/http/decoder"
 	"github.com/Ithildur/EiluneKit/http/middleware"
 	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/http/routes"
@@ -120,6 +122,63 @@ func TestTypedRequest(t *testing.T) {
 				t.Fatalf("handler calls=%d want %d", calls, before)
 			}
 		})
+	}
+}
+
+func TestBindingErrorMapping(t *testing.T) {
+	child := routes.NewBlueprint(routes.DefaultMiddleware(middleware.LimitBody(8)))
+	child.Put("/{tenant}/{id}", "", func(context.Context, updateRequest) (struct{}, error) {
+		t.Fatal("handler called after binding failed")
+		return struct{}{}, nil
+	})
+	custom := child.RoutesAt("/custom")
+	routes.MapBindingError(func(_ *http.Request, f routes.BindingFailure) error {
+		if f.Kind == routes.InvalidJSON && f.Source == routes.BindingJSON && errors.Is(f.Err, decoder.ErrInvalidJSON) {
+			return routes.Error(422, "bad_body", "check the body")
+		}
+		return nil
+	})(&custom[0])
+
+	api := routes.NewBlueprint(routes.DefaultBindingErrorMapper(func(_ *http.Request, f routes.BindingFailure) error {
+		if f.Source == routes.ParameterPath && !errors.Is(f.Err, strconv.ErrSyntax) {
+			t.Errorf("lost conversion error: %v", f.Err)
+		}
+		if f.Kind == routes.InvalidQuery {
+			return nil
+		}
+		return routes.Error(422, string(f.Kind), string(f.Source)+"."+f.Name)
+	}))
+	api.Include("/api", child)
+	api.Add(custom...)
+	h, err := routes.NewHandler(append(api.Routes(), child.Routes()...), routes.HandlerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path, trace, media, body string
+		status                   int
+		want                     string
+	}{
+		{"/api/t/bad", "", "text/plain", "{", 422, `{"code":"invalid_parameter","message":"path.id"}`},
+		{"/api/t/bad?page=%xx", "", "", "", 400, `{"code":"invalid_query","message":"invalid query string"}`},
+		{"/api/t/1?page=1&page=2", "", "", "", 422, `{"code":"repeated_parameter","message":"query.page"}`},
+		{"/api/t/1", "", "", "", 422, `{"code":"missing_parameter","message":"header.X-Trace"}`},
+		{"/t/bad", "", "", "", 400, `{"code":"invalid_parameter","message":"invalid path parameter: id"}`},
+		{"/custom/t/bad", "", "", "", 400, `{"code":"invalid_parameter","message":"invalid path parameter: id"}`},
+		{"/custom/t/1", "req", "application/json", "{", 422, `{"code":"bad_body","message":"check the body"}`},
+		{"/custom/t/1", "req", "text/plain", `{"name":"x"}`, 415, `{"code":"unsupported_media_type","message":"content-type must be application/json"}`},
+		{"/custom/t/1", "req", "application/json", `{"name":"x"}`, 413, `{"code":"body_too_large","message":"request body too large"}`},
+	} {
+		r := httptest.NewRequest("PUT", tc.path, strings.NewReader(tc.body))
+		r.Header.Set("Content-Type", tc.media)
+		if tc.trace != "" {
+			r.Header.Set("X-Trace", tc.trace)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.status || w.Body.String() != tc.want {
+			t.Errorf("%s: got %d %s, want %d %s", tc.path, w.Code, w.Body, tc.status, tc.want)
+		}
 	}
 }
 
@@ -302,11 +361,16 @@ func TestTypedSuccessStatus(t *testing.T) {
 		return struct{}{}, nil
 	}
 	ping := func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil }
-	api.Post("/items", "", create, routes.Status(http.StatusCreated), routes.OperationID("create"))
+	clone := func(r *routes.Route) { *r = r.Clone() }
+	api.Post("/items", "", create, clone, routes.Status(http.StatusCreated), routes.OperationID("create"))
+	copied := api.Routes()[0]
+	copied.Path, copied.OperationID = "/copy", "copy"
+	routes.Status(http.StatusAccepted)(&copied)
+	api.Add(copied)
 	api.Delete("/items/{id}", "", remove, routes.Status(http.StatusNoContent), routes.OperationID("remove"))
 	api.Post("/archive/{id}", "", archive, routes.OperationID("archive"))
 	api.Post("/ping", "", ping, routes.OperationID("ping"))
-	api.Post("/ping-json", "", ping, routes.Status(http.StatusOK), routes.OperationID("pingJSON"))
+	api.Post("/ping-json", "", ping, routes.Status(http.StatusOK), clone, routes.OperationID("pingJSON"))
 	api.Post("/queue", "", create, routes.OperationID("queue"),
 		routes.JSONResponse(http.StatusAccepted, "Queued", routes.SchemaOf[updateResponse]("")),
 		routes.EmptyResponse(http.StatusNoContent, "No updates"),
@@ -323,6 +387,7 @@ func TestTypedSuccessStatus(t *testing.T) {
 		body         string
 	}{
 		{"POST", "/items", 201, `{"id":42,"name":"kit"}`},
+		{"POST", "/copy", 202, `{"id":42,"name":"kit"}`},
 		{"POST", "/queue", 202, `{"id":42,"name":"kit"}`},
 		{"DELETE", "/items/42", 204, ""},
 		{"DELETE", "/items/7", 404, `{"code":"not_found","message":"item not found"}`},
@@ -343,6 +408,9 @@ func TestTypedSuccessStatus(t *testing.T) {
 
 	doc := generateTypedOpenAPI(t, list)
 	created := doc.Paths.Value("/items").Post.Responses
+	if responses := doc.Paths.Value("/copy").Post.Responses; responses.Status(201) != nil || responses.Status(202) == nil {
+		t.Fatal("copied route must document 202 instead of the inferred 201")
+	}
 	deleted := doc.Paths.Value("/items/{id}").Delete.Responses
 	archived := doc.Paths.Value("/archive/{id}").Post.Responses
 	queued := doc.Paths.Value("/queue").Post.Responses

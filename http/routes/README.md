@@ -125,7 +125,7 @@ The application supplies `items`. A `PATCH /tenants/acme/items/42?notify=false` 
 - Header names must be valid HTTP tokens. `header:"Host"` reads `Request.Host`. Registration rejects `header` tags for the OpenAPI reserved names `Accept`, `Authorization` and `Content-Type`. Read these from `routes.HTTP(ctx).Request.Header` or in middleware.
 - JSON requests and responses must specify duration units. Registration rejects bare `time.Duration` values. Use an integer such as `TimeoutMS int64` or a type with custom JSON encoding or decoding.
 - Any `json` field requires a non-null `application/json` body. Field names are case-sensitive, unknown fields are ignored and omitted fields retain zero values. The body cannot overwrite other sources. Set a size limit with `LimitBody` as needed.
-- JSON-only requests decode directly into the request type. Parameter binding and mixed requests use reflection to assign fields by cached index. Invalid parameters or JSON return 400, exceeding a configured body limit returns 413 and unsupported media types return 415.
+- JSON-only requests decode directly into the request type. Parameter binding and mixed requests use reflection to assign fields by cached index. By default, invalid parameters or JSON return 400, exceeding a configured body limit returns 413 and unsupported media types return 415.
 
 Use `struct{}` for empty input or output. As a request type it skips parameter binding. As a response type it defaults to 204 with no body. Other results default to 200 JSON. OpenAPI reflects the same status and response body.
 
@@ -164,6 +164,42 @@ Wrapping with `%w` preserves the status, `code` and `message` without exposing t
 Typed endpoints automatically declare `4XX` and `5XX` in OpenAPI using `response.ErrorResponse`. The `4XX` range covers the 404 above. To list it separately, add `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`. Specific statuses take precedence over ranges. Documentation options do not change runtime responses.
 
 For typed HEAD endpoints, OpenAPI keeps descriptions and headers but omits all response bodies, including explicitly declared ones.
+
+### Request binding errors
+
+Set a Blueprint default with `DefaultBindingErrorMapper` and override it on a typed endpoint with `MapBindingError`. `Include` and `Add` preserve a route’s existing mapper. Return `routes.Error` to customize the response or `nil` for the built-in response. To reuse the default mapper, call it explicitly as shown below.
+
+```go
+mapBindingError := func(_ *http.Request, f routes.BindingFailure) error {
+	if f.Kind == routes.InvalidParameter && f.Source == routes.ParameterPath && f.Name == "id" {
+		return routes.Error(422, "invalid_id", "Invalid item ID")
+	}
+	return nil
+}
+api := routes.NewBlueprint(routes.DefaultBindingErrorMapper(mapBindingError))
+api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
+	routes.Use(middleware.LimitBody(1<<20)),
+	routes.MapBindingError(func(r *http.Request, f routes.BindingFailure) error {
+		if f.Kind == routes.InvalidJSON {
+			return routes.Error(400, "bad_payload", "Invalid request body")
+		}
+		return mapBindingError(r, f)
+	}),
+)
+```
+
+`BindingJSON` identifies a JSON body and is invalid for OpenAPI `Parameter.In`. `BindingFailure.Err` holds the underlying error when available and may contain sensitive input. `Name` is empty for a malformed query string or a body error.
+
+| `Kind` | `Source` | Built-in response |
+|---|---|---|
+| `InvalidQuery` | `ParameterQuery` | 400 `invalid_query` |
+| `MissingParameter`, `RepeatedParameter` | `ParameterQuery`, `ParameterHeader` | 400 `invalid_parameter` |
+| `InvalidParameter` (conversion failed) | `ParameterPath`, `ParameterQuery`, `ParameterHeader` | 400 `invalid_parameter` |
+| `InvalidJSON` (including a missing or null body) | `BindingJSON` | 400 `invalid_json` |
+| `UnsupportedMediaType` | `BindingJSON` | 415 `unsupported_media_type` |
+| `BodyTooLarge` | `BindingJSON` | 413 `body_too_large` |
+
+Binding stops at the first failure and skips the endpoint. When query fields are present, the query string is parsed first. Parameters follow struct field order, then the body is checked for presence and media type before decoding under the configured size limit. Responses sent earlier by middleware or authentication bypass this callback.
 
 ### HTTP request and response access
 
@@ -205,9 +241,9 @@ api.Add(routes.Route{
 
 Read path parameters with `r.PathValue(name)`. Declare endpoint path parameters explicitly for OpenAPI. Wildcard routes are unsupported by OpenAPI generation.
 
-`NewBlueprintLegacy()` and `BlueprintLegacy` are deprecated. Existing handlers can still receive up to 15 positional strings in final path order, including prefixes and `*`. Named parameters default to required strings unless overridden with `routes.Parameters`. Both builders support `Include`.
+`NewBlueprintLegacy()`, `BlueprintLegacy`, its handler registration methods and the `routes.HandlerFunc` constraint are deprecated. Existing handlers can still receive up to 15 positional strings in final path order, including prefixes and `*`. Named parameters default to required strings unless overridden with `routes.Parameters`. Both builders support `Include`.
 
-`Blueprint.Routes()` and `RoutesAt()` return owned `[]routes.Route` copies. Pass the same final route list to mounting and contract generation. For HTTP handlers, dynamic prefix parameters default to required strings unless explicitly declared.
+`Blueprint.Routes()` and `RoutesAt()` return owned `[]routes.Route` copies. Applying `routes.Status` or `routes.MapBindingError` to a copy leaves the original unchanged. Changing the status replaces the inferred success response and keeps explicitly declared responses. Pass the same final route list to mounting and contract generation. For HTTP handlers, dynamic prefix parameters default to required strings unless explicitly declared.
 
 Build and mount Blueprints at startup, then leave routes and middleware configuration unchanged while serving. The same Blueprint can be mounted under different prefixes with independent parameter bindings. Pass required values explicitly to asynchronous tasks; do not access chi's route context or keep using `ResponseWriter` after routing returns.
 

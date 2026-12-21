@@ -62,6 +62,9 @@ type Route struct {
 // Clone 返回 r 的副本。
 func (r Route) Clone() Route {
 	out := r
+	if h, ok := r.Handler.(*modelHandler); ok {
+		out.Handler = new(*h)
+	}
 	out.Tags = append([]string(nil), r.Tags...)
 	out.Middleware = append([]Middleware(nil), r.Middleware...)
 	out.Parameters = slices.Clone(r.Parameters)

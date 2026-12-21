@@ -13,6 +13,9 @@ import (
 // Up to 15 extra strings receive dynamic path values in final route order.
 // HandlerFunc 是 BlueprintLegacy 方法接受的 handler 签名集合。
 // 最多 15 个额外 string 参数按最终路由顺序接收动态 path 值。
+//
+// Deprecated: Use a typed [Blueprint] handler or an [http.Handler] with [Route.Handler].
+// 已弃用。使用 [Blueprint] 的强类型处理函数，或将 [http.Handler] 赋给 [Route.Handler]。
 type HandlerFunc interface {
 	~func(http.ResponseWriter, *http.Request) |
 		~func(http.ResponseWriter, *http.Request, string) |
