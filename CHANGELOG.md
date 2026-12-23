@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## v0.5.1 - 2026-12-23
 
 ### Added
 
 - Typed Blueprint endpoints can customize binding errors with `routes.DefaultBindingErrorMapper` and per-route `routes.MapBindingError`. Return `routes.Error` to set the status, code and message, or `nil` to keep the built-in response.
+
+### Changed
+
+- Updated `github.com/klauspost/compress` from v1.20.5 to v1.21.0.
 
 ### Fixed
 
