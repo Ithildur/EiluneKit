@@ -340,7 +340,7 @@ func TestTypedHeadSharedResponses(t *testing.T) {
 	}
 }
 
-func TestTypedSuccessStatus(t *testing.T) {
+func TestTypedResponseStatus(t *testing.T) {
 	api := routes.NewBlueprint()
 	create := func(context.Context, struct{}) (updateResponse, error) {
 		return updateResponse{ID: 42, Name: "kit"}, nil
@@ -367,6 +367,17 @@ func TestTypedSuccessStatus(t *testing.T) {
 	copied.Path, copied.OperationID = "/copy", "copy"
 	routes.Status(http.StatusAccepted)(&copied)
 	api.Add(copied)
+	api.Put("/items/{id}", "", func(ctx context.Context, req target) (updateResponse, error) {
+		switch req.ID {
+		case 7:
+			routes.HTTP(ctx).SetStatus(http.StatusConflict)
+		case 8:
+			routes.HTTP(ctx).SetStatus(http.StatusNoContent)
+		}
+		return updateResponse{ID: int64(req.ID), Name: "kit"}, nil
+	}, routes.OperationID("update"),
+		routes.JSONResponse(409, "Current item", routes.SchemaOf[updateResponse]("")),
+		routes.EmptyResponse(204, "No changes"))
 	api.Delete("/items/{id}", "", remove, routes.Status(http.StatusNoContent), routes.OperationID("remove"))
 	api.Post("/archive/{id}", "", archive, routes.OperationID("archive"))
 	api.Post("/ping", "", ping, routes.OperationID("ping"))
@@ -389,6 +400,9 @@ func TestTypedSuccessStatus(t *testing.T) {
 		{"POST", "/items", 201, `{"id":42,"name":"kit"}`},
 		{"POST", "/copy", 202, `{"id":42,"name":"kit"}`},
 		{"POST", "/queue", 202, `{"id":42,"name":"kit"}`},
+		{"PUT", "/items/42", 200, `{"id":42,"name":"kit"}`},
+		{"PUT", "/items/7", 409, `{"id":7,"name":"kit"}`},
+		{"PUT", "/items/8", 204, ""},
 		{"DELETE", "/items/42", 204, ""},
 		{"DELETE", "/items/7", 404, `{"code":"not_found","message":"item not found"}`},
 		{"POST", "/archive/42", 204, ""},
@@ -408,6 +422,10 @@ func TestTypedSuccessStatus(t *testing.T) {
 
 	doc := generateTypedOpenAPI(t, list)
 	created := doc.Paths.Value("/items").Post.Responses
+	updated := doc.Paths.Value("/items/{id}").Put.Responses
+	if len(updated.Status(204).Value.Content) != 0 || updated.Status(409).Value.Content["application/json"].Schema.Value.Properties["id"] == nil {
+		t.Fatal("expected an empty 204 and the current item for 409")
+	}
 	if responses := doc.Paths.Value("/copy").Post.Responses; responses.Status(201) != nil || responses.Status(202) == nil {
 		t.Fatal("copied route must document 202 instead of the inferred 201")
 	}
@@ -514,17 +532,15 @@ func TestTypedDeclarations(t *testing.T) {
 	})
 	var empty func(context.Context, struct{}) (int, error)
 	mustPanic(t, func() { api.Delete("/", "", empty) })
-	mustPanic(t, func() {
-		remove := func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil }
-		api.Delete("/", "", remove, routes.JSONResponse(204, "Removed", routes.SchemaOf[string]("")))
-	})
+	for _, status := range []int{103, 204, 205, 304} {
+		mustPanic(t, func() {
+			api.Get("/", "", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil },
+				routes.Status(201), routes.JSONResponse(status, "Invalid body", routes.SchemaOf[string]("")))
+		})
+	}
 	mustPanic(t, func() {
 		api.Get("/", "", func(context.Context, struct{}) (string, error) { return "ok", nil },
 			routes.EmptyResponse(200, "Empty"))
-	})
-	mustPanic(t, func() {
-		api.Post("/", "", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil },
-			routes.Status(201), routes.JSONResponse(205, "Reset", routes.SchemaOf[string]("")))
 	})
 	for _, status := range []int{199, 204, 205, 300} {
 		mustPanic(t, func() {

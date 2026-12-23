@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- `routes.HTTP(ctx).SetStatus` now accepts 300–599 in addition to 2xx. Returning a nil error sends the typed result with pending headers and cookies even for 4xx and 5xx. Use `routes.Error` for the standard error payload or declare a custom payload with `routes.JSONResponse`.
+- Dynamic 204 and 205 responses no longer require a `struct{}` result. Like 304, they discard the result without encoding it. Registration defaults set with `routes.Status` are unchanged.
+- Typed route registration now panics if a 1xx (including `1XX`) or 304 response declares a body. `openapi.Generate` rejects bodies on 1xx, 204, 205 and 304 for all routes, including raw and legacy handlers. Use `routes.EmptyResponse` for individual statuses or omit `Content` from `routes.Response` for `1XX`.
+- `response.WriteJSON` and `response.WriteJSONError` now skip encoding and body writes for 1xx, 204, 205 and 304. After an informational response such as 103, send the final response separately.
+
 ## v0.5.1 - 2026-12-23
 
 ### Added

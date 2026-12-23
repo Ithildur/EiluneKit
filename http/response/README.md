@@ -4,6 +4,8 @@
 
 JSON writers and optional error handlers. Import `github.com/Ithildur/EiluneKit/http/response`.
 
+`WriteJSON` and `WriteJSONError` skip encoding and write only headers for 1xx, 204, 205 and 304. An informational response such as 103 still needs a final response.
+
 ## Error handlers
 
 | Constructor | Status | Code | Message |

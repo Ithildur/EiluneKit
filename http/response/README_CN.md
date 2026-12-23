@@ -4,6 +4,8 @@
 
 JSON 写入函数和可选的错误 handler。导入路径：`github.com/Ithildur/EiluneKit/http/response`。
 
+状态码为 1xx、204、205 或 304 时，`WriteJSON` 和 `WriteJSONError` 跳过编码，只写响应头。发送 103 等临时响应后仍需发送最终响应。
+
 ## 错误 handler
 
 | 构造函数 | 状态码 | Code | Message |

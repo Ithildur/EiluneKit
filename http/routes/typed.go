@@ -85,9 +85,8 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 		panic(fmt.Sprintf("routes: %s %s: response: %v", method, path, err))
 	}
 	route.addErrorResponses(&input)
-	empty := result == reflect.TypeFor[struct{}]()
 	handler := &modelHandler{paths: input.paths, status: http.StatusOK}
-	if empty {
+	if result == reflect.TypeFor[struct{}]() {
 		handler.status = http.StatusNoContent
 	}
 	// Options may clone the route. The shared function must use the serving copy's options.
@@ -97,19 +96,12 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 		if failure != nil {
 			return failure.responseError(r, cfg.mapBindingError)
 		}
-		ctx := &handlerContext{Context: r.Context(), Request: r, status: cfg.status, emptyResult: empty}
+		ctx := &handlerContext{Context: r.Context(), Request: r, status: cfg.status}
 		out, err := fn(ctx, req)
 		if err != nil {
 			return err
 		}
-		if len(ctx.header) != 0 {
-			w = &successWriter{ResponseWriter: w, header: ctx.header}
-		}
-		if withoutBody(ctx.status) {
-			w.WriteHeader(ctx.status)
-			return nil
-		}
-		response.WriteJSON(w, ctx.status, out)
+		httproute.WriteJSON(w, ctx.status, out, ctx.header)
 		return nil
 	}
 	route.Handler = handler
@@ -125,21 +117,20 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 
 func (h *modelHandler) finalizeResponses(r *Route) {
 	status := h.status
-	if withoutBody(status) && h.responseType != reflect.TypeFor[struct{}]() {
+	if httproute.StatusForbidsBody(status) && h.responseType != reflect.TypeFor[struct{}]() {
 		panic(fmt.Sprintf("routes: %s %s: status %d requires a struct{} result", r.Method, r.Path, status))
-	}
-	// Middleware can send additional responses independently of the handler result.
-	// 中间件可以独立于处理函数的返回值发送其他响应。
-	for _, code := range []string{"204", "205"} {
-		if len(r.Responses[code].Content) != 0 {
-			panic(fmt.Sprintf("routes: %s %s: status %s cannot have a response body", r.Method, r.Path, code))
-		}
 	}
 	// net/http omits the body for every HEAD response, including errors.
 	// net/http 省略所有 HEAD 响应的响应体，包括错误响应。
 	head := strings.EqualFold(strings.TrimSpace(r.Method), http.MethodHead)
-	if head {
-		for code, resp := range r.Responses {
+	for code, resp := range r.Responses {
+		if len(resp.Content) == 0 {
+			continue
+		}
+		if httproute.ResponseKeyForbidsBody(code) {
+			panic(fmt.Sprintf("routes: %s %s: status %s cannot have a response body", r.Method, r.Path, code))
+		}
+		if head {
 			resp.Content = nil
 			r.Responses[code] = resp
 		}
@@ -156,7 +147,7 @@ func (h *modelHandler) finalizeResponses(r *Route) {
 	}
 	code := strconv.Itoa(status)
 	if declared, ok := r.Responses[code]; ok {
-		if !head && !withoutBody(status) && len(declared.Content) == 0 {
+		if !head && !httproute.StatusForbidsBody(status) && len(declared.Content) == 0 {
 			panic(fmt.Sprintf("routes: %s %s: status %d requires a response body", r.Method, r.Path, status))
 		}
 		return
@@ -167,7 +158,7 @@ func (h *modelHandler) finalizeResponses(r *Route) {
 
 func (h *modelHandler) successResponse(status int, head bool) Response {
 	resp := Response{Description: cmp.Or(http.StatusText(status), "Success")}
-	if !head && !withoutBody(status) {
+	if !head && !httproute.StatusForbidsBody(status) {
 		resp.Content = Content{jsonMediaType: {Type: h.responseType}}
 	}
 	return resp

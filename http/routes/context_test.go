@@ -40,7 +40,14 @@ func TestHTTPResponse(t *testing.T) {
 		switch req.ID {
 		case "conflict":
 			return 0, routes.Error(http.StatusConflict, "conflict", "already exists")
-		case "invalid":
+		case "redirect":
+			h.SetStatus(http.StatusSeeOther)
+			h.Header().Set("Location", "/items/42")
+		case "reset":
+			h.SetStatus(http.StatusResetContent)
+		case "explicit-500":
+			h.SetStatus(http.StatusInternalServerError)
+		case "encoding-error":
 			return math.NaN(), nil
 		}
 		return 42, nil
@@ -50,14 +57,18 @@ func TestHTTPResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		id     string
-		status int
-		body   string
+		id                 string
+		status             int
+		body               string
+		wantHandlerHeaders bool
 	}{
-		{"created", 201, "42"},
-		{"unchanged", 202, "1"},
-		{"conflict", 409, `{"code":"conflict","message":"already exists"}`},
-		{"invalid", 500, `{"code":"internal_error","message":"internal server error"}`},
+		{"created", 201, "42", true},
+		{"unchanged", 202, "1", false},
+		{"redirect", 303, "42", true},
+		{"reset", 205, "", true},
+		{"conflict", 409, `{"code":"conflict","message":"already exists"}`, false},
+		{"explicit-500", 500, "42", true},
+		{"encoding-error", 500, `{"code":"internal_error","message":"internal server error"}`, false},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			t.Parallel()
@@ -67,9 +78,12 @@ func TestHTTPResponse(t *testing.T) {
 			defer res.Body.Close()
 			source := "middleware"
 			cookies := []string{"outer=ok"}
-			if tc.id == "created" {
+			if tc.wantHandlerHeaders {
 				source = "handler"
-				cookies = append(cookies, "first=created; HttpOnly", "second=ok")
+				cookies = append(cookies, "first="+tc.id+"; HttpOnly", "second=ok")
+			}
+			if tc.status == 303 && res.Header.Get("Location") != "/items/42" {
+				t.Errorf("missing redirect location: %v", res.Header)
 			}
 			if res.StatusCode != tc.status || w.Body.String() != tc.body ||
 				res.Header.Get("X-Source") != source || !slices.Equal(res.Header.Values("Set-Cookie"), cookies) {
@@ -83,7 +97,7 @@ func TestHTTPInvalidStatus(t *testing.T) {
 	api := routes.NewBlueprint()
 	api.Get("/", "", func(ctx context.Context, _ struct{}) (string, error) {
 		h := routes.HTTP(ctx)
-		for _, status := range []int{199, 204, 205, 300} {
+		for _, status := range []int{199, 600} {
 			mustPanic(t, func() { h.SetStatus(status) })
 		}
 		return "ok", nil

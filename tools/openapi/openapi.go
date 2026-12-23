@@ -281,6 +281,9 @@ func (b *builder) buildResponses(index int, route routes.Route) (*openapi3.Respo
 			return nil, routeError(index, route, fmt.Errorf("invalid response status %q", status))
 		}
 		response := route.Responses[status]
+		if len(response.Content) != 0 && httproute.ResponseKeyForbidsBody(status) {
+			return nil, routeError(index, route, fmt.Errorf("status %s cannot have a response body", status))
+		}
 		if strings.TrimSpace(response.Description) == "" {
 			return nil, routeError(index, route, fmt.Errorf("response %s description is required", status))
 		}

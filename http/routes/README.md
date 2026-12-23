@@ -149,7 +149,7 @@ api.Delete("/items/{id}", "Delete item", deleteItem)
 api.Post("/logout", "Log out", logout)
 ```
 
-Use `routes.Status` to override the default success status. For example, `routes.Status(http.StatusOK)` sends a `struct{}` result as the JSON object `{}` with status 200. HEAD uses the same JSON encoding and error handling as GET. The HTTP server omits the body. A handler returning 204 or 205 must return `struct{}`. Registration rejects a conflicting default response, a status outside 200–299 passed to `routes.Status`, or use of `routes.Status` on a legacy handler. Additional responses can describe middleware behavior independently of the handler result. A 204 or 205 declaration must never include a body.
+Use `routes.Status` to set the default success status at registration. For example, `routes.Status(http.StatusOK)` sends a `struct{}` result as the JSON object `{}` with status 200. Registration panics for a conflicting default response, a status outside 200–299, a default of 204 or 205 with a result other than `struct{}`, or use of `routes.Status` on a legacy handler. Additional responses can describe middleware behavior independently of the handler result. Typed registration and OpenAPI generation reject response bodies for 1xx (including `1XX`), 204, 205 and 304.
 
 Use `routes.Error(status, code, message)` to set the HTTP status and public JSON fields for an application error.
 
@@ -205,26 +205,46 @@ The handler checks business rules such as `id > 0` after binding succeeds. For a
 
 ### HTTP request and response access
 
-Typed handlers can call `routes.HTTP(ctx)` directly. For example, an update can return 200 by default and switch to 201 when it creates an item.
+Use `routes.HTTP(ctx).SetStatus` to select a final status for one request. An update can return 200 with the updated item, 409 with the current item, or 204 without a body.
 
 ```go
+type putRequest struct {
+	ID   int64  `path:"id"`
+	Name string `json:"name"`
+}
+
 func putItem(ctx context.Context, req putRequest) (itemResponse, error) {
 	h := routes.HTTP(ctx)
-	item, created, err := items.Put(ctx, req, h.Request.Header.Get("If-Match"))
+	item, changed, err := items.Put(ctx, req)
+	if errors.Is(err, ErrConflict) {
+		h.SetStatus(http.StatusConflict)
+		return item, nil
+	}
 	if err != nil {
 		return itemResponse{}, err
 	}
-	if created {
-		h.SetStatus(http.StatusCreated)
-		h.Header().Set("Location", h.Request.URL.Path)
+	if !changed {
+		h.SetStatus(http.StatusNoContent)
 	}
 	return item, nil
 }
 ```
 
+Here `items.Put` returns the current item on conflict. Returning `routes.Error(409, ...)` instead would send the standard `code` and `message` fields. OpenAPI keeps the registered default. Declare alternative responses explicitly so the 409 schema takes precedence over `4XX`.
+
+```go
+api.Put("/items/{id}", "Update item", putItem,
+	routes.OperationID("updateItem"),
+	routes.JSONResponse(http.StatusConflict, "Current item", routes.SchemaOf[itemResponse]("")),
+	routes.EmptyResponse(http.StatusNoContent, "No changes"),
+)
+```
+
+`routes.JSONResponse` replaces the declaration for the same status. If both the handler and Kit can return 500, the schema must cover both the handler's result and Kit's `response.ErrorResponse` for encoding failures.
+
 - `h.Request` is the request after middleware. Binding has already consumed any declared JSON body.
-- `h.Header()` returns pending response headers. They replace matching middleware headers on success, except that `Set-Cookie` values append. Call `h.SetCookie(cookie)` once per cookie.
-- `h.SetStatus(code)` overrides the success status for this request only. It panics for a non-2xx code or for 204 or 205 with a result other than `struct{}`. OpenAPI keeps the registered status. Document additional responses with `routes.JSONResponse` or `routes.EmptyResponse`.
+- `h.SetStatus(code)` accepts 200–599 and panics otherwise. The last call wins. A nil error sends the result as JSON even for 4xx or 5xx. For 204, 205 and 304, any result type is allowed and the value is discarded without encoding. HEAD follows GET encoding and error handling, with the HTTP server omitting the body.
+- `h.Header()` and `h.SetCookie(cookie)` stage headers and cookies for the selected response, including redirects and bodyless responses. Matching middleware headers are replaced, except that `Set-Cookie` values append. For a redirect, set `Location` explicitly.
 - A handler error or JSON encoding failure discards the pending headers, cookies and status while preserving headers already set by middleware.
 
 Pass the handler's `ctx` or a context derived from it. Access HTTP state synchronously during the handler call. Passing a context without this state panics. Middleware, raw `Route.Handler` values and legacy handlers use their HTTP arguments directly.

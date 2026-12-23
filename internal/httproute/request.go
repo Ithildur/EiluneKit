@@ -1,5 +1,5 @@
-// Package httproute shares HTTP request rules across route registration and middleware.
-// Package httproute 提供路由注册与中间件共用的 HTTP 请求规则。
+// Package httproute shares HTTP request and response rules.
+// Package httproute 提供共用的 HTTP 请求和响应规则。
 package httproute
 
 import (

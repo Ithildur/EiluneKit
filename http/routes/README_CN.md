@@ -149,7 +149,7 @@ api.Delete("/items/{id}", "Delete item", deleteItem)
 api.Post("/logout", "Log out", logout)
 ```
 
-用 `routes.Status` 覆盖默认成功状态码。例如，返回 `struct{}` 时可用 `routes.Status(http.StatusOK)` 发送 200 和 JSON 对象 `{}`。HEAD 与 GET 共用 JSON 编码和错误处理逻辑，HTTP 服务器会省略响应体。处理函数返回 204 或 205 时必须使用 `struct{}`。默认响应声明冲突、传给 `routes.Status` 的状态码超出 200–299 或在 Legacy 上使用 `routes.Status` 都会在注册时 panic。额外响应可以描述中间件的行为，不受处理函数返回类型限制。任何 204 或 205 声明都不能带响应体。
+注册时用 `routes.Status` 设置默认成功状态码。例如，返回 `struct{}` 时可用 `routes.Status(http.StatusOK)` 发送 200 和 JSON 对象 `{}`。默认响应声明冲突、状态码超出 200–299、默认使用 204 或 205 但返回类型不是 `struct{}`，或在 Legacy 上使用 `routes.Status`，都会在注册时 panic。额外响应可以描述中间件的行为，不受处理函数返回类型限制。强类型路由注册和 OpenAPI 生成均拒绝为 1xx（含 `1XX`）、204、205 和 304 声明响应体。
 
 使用 `routes.Error(status, code, message)` 指定业务错误的 HTTP 状态码和公开的 JSON 字段。
 
@@ -205,26 +205,46 @@ api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
 
 ### 访问 HTTP 请求和响应
 
-强类型处理函数可直接使用 `routes.HTTP(ctx)`。例如，更新资源时默认返回 200，首次创建时改为 201。
+用 `routes.HTTP(ctx).SetStatus` 选择本次请求的最终状态码。例如，更新成功时返回 200 和更新后的条目，冲突时返回 409 和当前条目，内容未变化时返回 204 空响应。
 
 ```go
+type putRequest struct {
+	ID   int64  `path:"id"`
+	Name string `json:"name"`
+}
+
 func putItem(ctx context.Context, req putRequest) (itemResponse, error) {
 	h := routes.HTTP(ctx)
-	item, created, err := items.Put(ctx, req, h.Request.Header.Get("If-Match"))
+	item, changed, err := items.Put(ctx, req)
+	if errors.Is(err, ErrConflict) {
+		h.SetStatus(http.StatusConflict)
+		return item, nil
+	}
 	if err != nil {
 		return itemResponse{}, err
 	}
-	if created {
-		h.SetStatus(http.StatusCreated)
-		h.Header().Set("Location", h.Request.URL.Path)
+	if !changed {
+		h.SetStatus(http.StatusNoContent)
 	}
 	return item, nil
 }
 ```
 
+示例中的 `items.Put` 在冲突时返回当前条目。如果改为返回 `routes.Error(409, ...)`，客户端会收到标准的 `code` 和 `message` 字段。OpenAPI 保留注册时的默认状态码。显式声明其他响应后，409 的业务模型优先于 `4XX` 的通用错误模型。
+
+```go
+api.Put("/items/{id}", "Update item", putItem,
+	routes.OperationID("updateItem"),
+	routes.JSONResponse(http.StatusConflict, "Current item", routes.SchemaOf[itemResponse]("")),
+	routes.EmptyResponse(http.StatusNoContent, "No changes"),
+)
+```
+
+`routes.JSONResponse` 会覆盖同一状态码的已有声明。如果处理函数和 Kit 都可能返回 500，声明的模型需同时涵盖业务结果和编码失败时 Kit 返回的 `response.ErrorResponse`。
+
 - `h.Request` 是经过中间件处理的请求。进入处理函数时，标签绑定已读取声明的 JSON 请求体。
-- `h.Header()` 返回暂存的响应头。提交时同名字段覆盖中间件的值，`Set-Cookie` 追加。可多次调用 `h.SetCookie(cookie)`。
-- `h.SetStatus(code)` 只覆盖本次请求的成功状态码。非 2xx 状态码，或为非 `struct{}` 结果设置 204、205，会 panic。OpenAPI 保留注册时的成功状态码，用 `routes.JSONResponse` 或 `routes.EmptyResponse` 补充动态响应。
+- `h.SetStatus(code)` 接受 200–599，超出范围会 panic。多次调用以最后一次为准。返回的错误为 nil 时，4xx、5xx 也会发送业务 JSON。动态选择 204、205 或 304 时允许任意返回类型，直接丢弃返回值并跳过编码。HEAD 沿用 GET 的编码和错误处理逻辑，HTTP 服务器会省略响应体。
+- `h.Header()` 和 `h.SetCookie(cookie)` 为所选响应暂存响应头和 Cookie，重定向和空响应也会提交。同名字段覆盖中间件的值，`Set-Cookie` 追加。重定向时需显式设置 `Location`。
 - 处理函数返回错误或 JSON 编码失败时，框架丢弃暂存的响应头、Cookie 和状态码，保留中间件已设置的响应头。
 
 使用处理函数收到的 `ctx` 或其派生 context。仅在处理函数执行期间同步访问 HTTP 状态。传入不含该状态的 context 会 panic。中间件、原生 `Route.Handler` 和 Legacy 处理函数直接使用各自的 HTTP 参数。

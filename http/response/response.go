@@ -3,8 +3,9 @@
 package response
 
 import (
-	"encoding/json/v2"
 	"net/http"
+
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
 // ErrorResponse is the standard JSON error payload.
@@ -15,23 +16,15 @@ type ErrorResponse struct {
 }
 
 // WriteJSON writes v as JSON with status.
-// Call WriteJSON(w, status, value).
+// Statuses 1xx, 204, 205 and 304 skip encoding and send no body.
 // WriteJSON 以 JSON 写入 value 和 status。
-// 调用 WriteJSON(w, status, value)。
+// 状态码为 1xx、204、205 或 304 时跳过编码，不发送响应体。
 //
 // Example / 示例:
 //
 //	response.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 func WriteJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	payload, err := json.Marshal(v)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"code":"internal_error","message":"internal server error"}`))
-		return
-	}
-	w.WriteHeader(status)
-	_, _ = w.Write(payload)
+	httproute.WriteJSON(w, status, v, nil)
 }
 
 // WriteJSONError writes ErrorResponse as JSON.

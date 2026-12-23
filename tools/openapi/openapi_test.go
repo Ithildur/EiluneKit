@@ -229,6 +229,16 @@ func TestGenerateRejectsContractDrift(t *testing.T) {
 			want: "has no parameter metadata",
 		},
 		{
+			name: "informational response with content",
+			routes: []routes.Route{{
+				Method: http.MethodGet, Path: "/widgets", OperationID: "listWidgets",
+				Responses: map[string]routes.Response{
+					"1XX": {Description: "Informational", Content: routes.Content{"application/json": routes.SchemaOf[string]("")}},
+				},
+			}},
+			want: "status 1XX cannot have a response body",
+		},
+		{
 			name: "missing response",
 			routes: []routes.Route{
 				func() routes.Route {

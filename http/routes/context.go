@@ -16,10 +16,9 @@ type handlerContext struct {
 }
 
 type httpState struct {
-	Request     *http.Request
-	header      http.Header
-	status      int
-	emptyResult bool
+	Request *http.Request
+	header  http.Header
+	status  int
 }
 
 func (c *handlerContext) Value(key any) any {
@@ -43,8 +42,8 @@ func HTTP(ctx context.Context) *httpState {
 	return state
 }
 
-// Header returns headers to send on success.
-// Header 返回成功时发送的响应头。
+// Header returns pending headers for the handler's result.
+// Header 返回随处理函数结果一起发送的暂存响应头。
 func (s *httpState) Header() http.Header {
 	if s.header == nil {
 		s.header = make(http.Header)
@@ -52,49 +51,23 @@ func (s *httpState) Header() http.Header {
 	return s.header
 }
 
-// SetCookie appends a cookie to the successful response.
-// SetCookie 为成功响应追加 Cookie。
+// SetCookie appends a cookie to the pending response.
+// SetCookie 向暂存响应追加 Cookie。
 func (s *httpState) SetCookie(cookie *http.Cookie) {
 	if value := cookie.String(); value != "" {
 		s.Header().Add("Set-Cookie", value)
 	}
 }
 
-// SetStatus overrides the success status for this request only.
-// It panics for non-2xx statuses or a result other than struct{} for 204 or 205.
-// SetStatus 只覆盖当前请求的成功状态码。
-// 状态码超出 2xx 或 204、205 的返回类型不是 struct{} 时 panic。
+// SetStatus overrides the final status for this request. It panics outside 200–599.
+// A nil error sends the result as JSON, except that 204, 205 and 304 skip encoding.
+// Handler and encoding errors discard the pending status, headers and cookies.
+// SetStatus 覆盖当前请求的最终状态码。超出 200–599 时 panic。
+// 返回 nil 错误时发送 JSON 结果，204、205 和 304 跳过编码。
+// 处理函数返回错误或编码失败时丢弃暂存的状态码、响应头和 Cookie。
 func (s *httpState) SetStatus(status int) {
-	if status < 200 || status > 299 {
-		panic(fmt.Sprintf("routes: invalid success status %d", status))
-	}
-	if withoutBody(status) && !s.emptyResult {
-		panic(fmt.Sprintf("routes: status %d requires a struct{} result", status))
+	if status < 200 || status > 599 {
+		panic(fmt.Sprintf("routes: invalid final status %d", status))
 	}
 	s.status = status
-}
-
-func withoutBody(status int) bool {
-	return status == http.StatusNoContent || status == http.StatusResetContent
-}
-
-type successWriter struct {
-	http.ResponseWriter
-	header http.Header
-}
-
-// WriteJSON can still choose 500 if encoding fails. Commit only on success.
-// WriteJSON 编码失败时仍可能返回 500，因此只在成功时提交响应头。
-func (w *successWriter) WriteHeader(status int) {
-	if status >= 200 && status < 300 {
-		dst := w.Header()
-		for name, values := range w.header {
-			if name == "Set-Cookie" {
-				dst[name] = append(dst[name], values...)
-			} else {
-				dst[name] = values
-			}
-		}
-	}
-	w.ResponseWriter.WriteHeader(status)
 }
