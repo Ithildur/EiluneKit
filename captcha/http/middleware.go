@@ -11,6 +11,7 @@ import (
 
 	"github.com/Ithildur/EiluneKit/captcha"
 	"github.com/Ithildur/EiluneKit/http/response"
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
 // TokenHeader carries the token returned by the browser widget.
@@ -49,7 +50,9 @@ func New(opts Options) (func(http.Handler) http.Handler, error) {
 				return
 			}
 			if err := opts.Verify(r.Context(), token); err != nil {
-				writeError(w, err)
+				if !httproute.RequestCanceled(r.Context(), err) {
+					writeError(w, err)
+				}
 				return
 			}
 			next.ServeHTTP(w, r)

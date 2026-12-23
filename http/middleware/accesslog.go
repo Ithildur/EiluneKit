@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -20,9 +21,11 @@ type AccessLogOptions struct {
 }
 
 // AccessLog logs requests with method, path, status, and latency.
+// A normal return after cancellation without a final response logs canceled=true and status=0.
 // Aborted requests include aborted=true and status=0 when no final status was observed.
 // Panics propagate unchanged. Skip and MinLevel also apply to aborted requests.
 // AccessLog 记录请求的 method、path、status 和 latency。
+// 请求取消后正常返回且未观察到最终响应时，记录 canceled=true 和 status=0。
 // 中止请求包含 aborted=true；未观察到最终状态时 status=0。
 // panic 原样传播；Skip 和 MinLevel 同样适用于中止请求。
 //
@@ -42,7 +45,8 @@ func AccessLog(opts AccessLogOptions) func(http.Handler) http.Handler {
 			completed := false
 			defer func() {
 				status := state.status
-				if status == 0 && completed {
+				canceled := completed && status == 0 && state.conn == nil && r.Context().Err() == context.Canceled
+				if status == 0 && completed && !canceled {
 					status = http.StatusOK
 				}
 				if opts.Skip != nil && opts.Skip(r, status) {
@@ -64,6 +68,8 @@ func AccessLog(opts AccessLogOptions) func(http.Handler) http.Handler {
 				)
 				if !completed {
 					attrs = append(attrs, slog.Bool("aborted", true))
+				} else if canceled {
+					attrs = append(attrs, slog.Bool("canceled", true))
 				}
 				if reqID := RequestIDFromContext(r.Context()); reqID != "" {
 					attrs = append(attrs, slog.String("request_id", reqID))

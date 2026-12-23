@@ -53,7 +53,15 @@ func Generate(routeList []routes.Route, opts Options) ([]byte, error) {
 	}
 	opts.Description = strings.TrimSpace(opts.Description)
 
-	b := newBuilder(routeList)
+	resolved := slices.Clone(routeList)
+	for i, route := range resolved {
+		responses, err := route.ResolvedResponses()
+		if err != nil {
+			return nil, routeError(i, route, err)
+		}
+		resolved[i].Responses = responses
+	}
+	b := newBuilder(resolved)
 	if err := b.collectSchemaNames(); err != nil {
 		return nil, err
 	}
@@ -234,7 +242,7 @@ func (b *builder) buildParameters(index int, route routes.Route, pathNames map[s
 			delete(pathNames, name)
 		}
 
-		schema, err := b.schema(param.Schema)
+		schema, err := b.parameterSchema(param)
 		if err != nil {
 			return nil, routeError(index, route, fmt.Errorf("parameter %q schema: %w", name, err))
 		}
@@ -251,6 +259,29 @@ func (b *builder) buildParameters(index int, route routes.Route, pathNames map[s
 		return nil, routeError(index, route, fmt.Errorf("path parameter %q has no parameter metadata", name))
 	}
 	return params, nil
+}
+
+func (b *builder) parameterSchema(param routes.Parameter) (*openapi3.SchemaRef, error) {
+	schema, err := b.schema(param.Schema)
+	min, max := param.Bounds()
+	if err != nil || min == nil && max == nil {
+		return schema, err
+	}
+	// Apply bounds to this parameter only. Schema.Min and Max round large integers to float64.
+	// 边界只作用于当前参数。Schema.Min 和 Max 会把大整数舍入到 float64。
+	s := &openapi3.Schema{Extensions: make(map[string]any)}
+	if schema.Ref == "" {
+		s.Type = schema.Value.Type
+	} else {
+		s.AllOf = openapi3.SchemaRefs{schema}
+	}
+	if min != nil {
+		s.Extensions["minimum"] = min
+	}
+	if max != nil {
+		s.Extensions["maximum"] = max
+	}
+	return &openapi3.SchemaRef{Value: s}, nil
 }
 
 func (b *builder) buildRequestBody(index int, route routes.Route) (*openapi3.RequestBodyRef, error) {
@@ -722,7 +753,9 @@ func (b *builder) addSchemaComponent(name string, schema *openapi3.SchemaRef) er
 }
 
 func (b *builder) schemaName(typeOf reflect.Type) string {
-	typeOf = indirectType(typeOf)
+	// The reflector asks for a name before following a nested alias.
+	// 反射器在展开嵌套别名前先查询名称。
+	typeOf, _ = wireType(typeOf)
 	if name := b.componentNames[typeOf]; name != "" {
 		return name
 	}

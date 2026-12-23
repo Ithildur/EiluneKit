@@ -2,41 +2,57 @@ package routes
 
 import "net/http"
 
-// BindingFailureKind identifies why request binding failed.
-// BindingFailureKind 标识请求绑定失败的原因。
-type BindingFailureKind string
+// BindingErrorKind identifies why request binding failed.
+// BindingErrorKind 标识请求绑定失败的原因。
+type BindingErrorKind string
 
 const (
-	InvalidQuery         BindingFailureKind = "invalid_query"
-	MissingParameter     BindingFailureKind = "missing_parameter"
-	RepeatedParameter    BindingFailureKind = "repeated_parameter"
-	InvalidParameter     BindingFailureKind = "invalid_parameter"
-	InvalidJSON          BindingFailureKind = "invalid_json"
-	BodyTooLarge         BindingFailureKind = "body_too_large"
-	UnsupportedMediaType BindingFailureKind = "unsupported_media_type"
+	InvalidQuery         BindingErrorKind = "invalid_query"
+	MissingParameter     BindingErrorKind = "missing_parameter"
+	RepeatedParameter    BindingErrorKind = "repeated_parameter"
+	InvalidParameter     BindingErrorKind = "invalid_parameter"
+	InvalidJSON          BindingErrorKind = "invalid_json"
+	BodyTooLarge         BindingErrorKind = "body_too_large"
+	UnsupportedMediaType BindingErrorKind = "unsupported_media_type"
 )
 
-// BindingJSON identifies a JSON body in [BindingFailure]. It is not a valid [Parameter.In] value.
-// BindingJSON 表示 [BindingFailure] 的来源是 JSON 请求体，不能用于 [Parameter.In]。
-const BindingJSON ParameterLocation = "json"
+// BindingSource identifies the part of the request that failed to bind.
+// BindingSource 标识绑定失败的请求来源。
+type BindingSource string
 
-// BindingFailure describes the first failure while binding a typed request.
+const (
+	SourcePath   BindingSource = "path"
+	SourceQuery  BindingSource = "query"
+	SourceHeader BindingSource = "header"
+	SourceBody   BindingSource = "body"
+)
+
+// BindingError describes the first failure while binding a typed request.
 // Name is empty for a malformed query string or a body error.
 // Err is the underlying error, if any, and may contain client input.
-// BindingFailure 描述强类型请求绑定时的首个错误。
+// BindingError 描述强类型请求绑定时的首个错误。
 // 查询串格式错误或请求体出错时 Name 为空。Err 为底层错误，可能为 nil，也可能包含客户端输入。
-type BindingFailure struct {
-	Kind   BindingFailureKind
-	Source ParameterLocation
+type BindingError struct {
+	Kind   BindingErrorKind
+	Source BindingSource
 	Name   string
 	Err    error
 }
+
+func (e BindingError) Error() string {
+	if e.Name == "" {
+		return string(e.Kind)
+	}
+	return string(e.Kind) + ": " + string(e.Source) + " " + e.Name
+}
+
+func (e BindingError) Unwrap() error { return e.Err }
 
 // BindingErrorMapper returns an [Error] to customize the response, or nil for
 // the built-in response. Other errors produce a 500. The endpoint never runs.
 // BindingErrorMapper 返回 [Error] 自定义响应，返回 nil 保留内置响应，其他错误返回 500。
 // 绑定失败时不调用端点处理函数。
-type BindingErrorMapper func(*http.Request, BindingFailure) error
+type BindingErrorMapper func(*http.Request, BindingError) error
 
 // DefaultBindingErrorMapper applies to typed routes without their own mapper.
 // DefaultBindingErrorMapper 为未单独配置的强类型路由设置默认绑定错误映射。
@@ -45,30 +61,28 @@ func DefaultBindingErrorMapper(fn BindingErrorMapper) BlueprintOption {
 }
 
 // MapBindingError overrides the Blueprint default for one typed endpoint.
-// A nil mapper inherits the default. Registration panics for legacy endpoints.
+// A nil mapper allows inheritance when adding the route. It panics for raw HTTP handlers.
 // MapBindingError 为单个强类型端点覆盖 Blueprint 默认的绑定错误映射。
-// 传入 nil 时继承默认策略。用于旧版端点时会在注册时 panic。
+// 传入 nil 时允许在添加路由时继承默认策略。用于原生 HTTP 处理函数时 panic。
 func MapBindingError(fn BindingErrorMapper) RouteOption {
 	return func(r *Route) {
-		h, ok := r.Handler.(*modelHandler)
-		if !ok {
-			panic("routes: MapBindingError requires a typed endpoint")
-		}
+		h := r.typed()
 		h.mapBindingError = fn
+		r.Handler = h
 	}
 }
 
-func (f BindingFailure) responseError(r *http.Request, mapper BindingErrorMapper) error {
+func (e BindingError) mapError(r *http.Request, mapper BindingErrorMapper) error {
 	if mapper != nil {
-		if err := mapper(r, f); err != nil {
+		if err := mapper(r, e); err != nil {
 			return err
 		}
 	}
-	switch f.Kind {
+	switch e.Kind {
 	case InvalidQuery:
 		return Error(400, "invalid_query", "invalid query string")
 	case MissingParameter, RepeatedParameter, InvalidParameter:
-		return Error(400, "invalid_parameter", "invalid "+string(f.Source)+" parameter: "+f.Name)
+		return Error(400, "invalid_parameter", "invalid "+string(e.Source)+" parameter: "+e.Name)
 	case InvalidJSON:
 		return Error(400, "invalid_json", "invalid json")
 	case BodyTooLarge:

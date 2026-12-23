@@ -9,11 +9,7 @@ import (
 	"github.com/Ithildur/EiluneKit/auth/passkey"
 	corerbac "github.com/Ithildur/EiluneKit/auth/rbac"
 	captchahttp "github.com/Ithildur/EiluneKit/captcha/http"
-	"github.com/Ithildur/EiluneKit/internal/authroute"
 )
-
-const defaultAuthBasePath = "/auth"
-const defaultMaxBodyBytes int64 = 1 << 20
 
 // RateLimitOptions configures login rate limiting.
 // RateLimitOptions 配置登录限流。
@@ -49,10 +45,11 @@ type Options struct {
 // DefaultOptions returns default handler options.
 // DefaultOptions 返回默认 handler 选项。
 func DefaultOptions() Options {
+	defaults := authhttp.DefaultOptions()
 	return Options{
-		BasePath:     new(defaultAuthBasePath),
-		MaxBodyBytes: defaultMaxBodyBytes,
-		RateLimit:    new(authhttp.DefaultRateLimitOptions()),
+		BasePath:     defaults.BasePath,
+		MaxBodyBytes: defaults.MaxBodyBytes,
+		RateLimit:    defaults.RateLimit,
 	}
 }
 
@@ -64,11 +61,7 @@ func (opts Options) normalized() Options {
 	}
 	opts.TrustedProxies = slices.Clone(opts.TrustedProxies)
 	opts.ClientIPHeaders = slices.Clone(opts.ClientIPHeaders)
-
-	rate := *cmp.Or(opts.RateLimit, defaults.RateLimit)
-	rate.TrustedProxies, rate.ClientIPHeaders = authroute.RateLimitIP(
-		rate.TrustedProxies, rate.ClientIPHeaders, opts.TrustedProxies, opts.ClientIPHeaders,
-	)
-	opts.RateLimit = &rate
+	rate := cmp.Or(opts.RateLimit, defaults.RateLimit)
+	opts.RateLimit = rate.WithClientIPDefaults(opts.TrustedProxies, opts.ClientIPHeaders)
 	return opts
 }

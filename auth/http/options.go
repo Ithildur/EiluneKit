@@ -12,7 +12,6 @@ import (
 	"github.com/Ithildur/EiluneKit/auth/passkey"
 	authsession "github.com/Ithildur/EiluneKit/auth/session"
 	captchahttp "github.com/Ithildur/EiluneKit/captcha/http"
-	"github.com/Ithildur/EiluneKit/internal/authroute"
 )
 
 const defaultMaxBodyBytes int64 = 1 << 20
@@ -30,8 +29,8 @@ type Options struct {
 	// BasePath is a route prefix. Nil defaults to "/auth"; new("") selects the root.
 	// BasePath 是路由前缀；nil 默认使用 "/auth"，new("") 选择根目录。
 	BasePath *string
-	// RefreshCookiePath defaults to the absolute HTTP path for BasePath when empty.
-	// RefreshCookiePath 为空时默认使用 BasePath 对应的绝对 HTTP 路径。
+	// RefreshCookiePath defaults to the matched auth prefix, including outer mounts.
+	// RefreshCookiePath 默认使用实际匹配的认证路径前缀，包含外层挂载路径。
 	RefreshCookiePath string
 	// CSRFCookiePath defaults to "/".
 	// CSRFCookiePath 默认为 "/"。
@@ -80,8 +79,8 @@ type Options struct {
 	// Events configures auth lifecycle hooks.
 	// Events 配置认证生命周期 hook。
 	Events Events
-	// Logger records auth lifecycle hook failures when set.
-	// Logger 非空时记录认证生命周期 hook 失败。
+	// Logger records hook and revocation failures. With nil, only failed compensation is logged via slog.Default().
+	// Logger 记录事件及补偿吊销失败。nil 时仅通过 slog.Default() 记录补偿失败。
 	Logger *slog.Logger
 }
 
@@ -108,12 +107,8 @@ func (opts Options) normalized() Options {
 	}
 	opts.TrustedProxies = slices.Clone(opts.TrustedProxies)
 	opts.ClientIPHeaders = slices.Clone(opts.ClientIPHeaders)
-
-	rate := *cmp.Or(opts.RateLimit, defaults.RateLimit)
-	rate.TrustedProxies, rate.ClientIPHeaders = authroute.RateLimitIP(
-		rate.TrustedProxies, rate.ClientIPHeaders, opts.TrustedProxies, opts.ClientIPHeaders,
-	)
-	opts.RateLimit = &rate
+	rate := cmp.Or(opts.RateLimit, defaults.RateLimit)
+	opts.RateLimit = rate.WithClientIPDefaults(opts.TrustedProxies, opts.ClientIPHeaders)
 
 	if strings.TrimSpace(opts.RefreshCookieName) == "" {
 		opts.RefreshCookieName = defaults.RefreshCookieName
@@ -124,19 +119,15 @@ func (opts Options) normalized() Options {
 	if strings.TrimSpace(opts.CSRFHeaderName) == "" {
 		opts.CSRFHeaderName = defaults.CSRFHeaderName
 	}
-	if strings.TrimSpace(opts.RefreshCookiePath) == "" {
-		opts.RefreshCookiePath = cmp.Or(*opts.BasePath, "/")
-	} else {
-		opts.RefreshCookiePath = normalizePath(opts.RefreshCookiePath)
-	}
-	opts.CSRFCookiePath = normalizePath(opts.CSRFCookiePath)
+	opts.RefreshCookiePath = normalizePath(opts.RefreshCookiePath)
+	opts.CSRFCookiePath = cmp.Or(normalizePath(opts.CSRFCookiePath), "/")
 	return opts
 }
 
 func normalizePath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
-		return "/"
+		return ""
 	}
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p

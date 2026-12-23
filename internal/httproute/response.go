@@ -1,10 +1,32 @@
 package httproute
 
 import (
+	"context"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"strconv"
 )
+
+// Error is an explicit HTTP response returned by a handler.
+// Error 表示处理函数显式返回的 HTTP 错误响应。
+type Error struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string { return e.Message }
+
+// RequestCanceled reports a request cancellation without an explicit response or timeout.
+// RequestCanceled 判断请求是否已取消且未指定显式响应或超时错误。
+func RequestCanceled(ctx context.Context, err error) bool {
+	if ctx.Err() != context.Canceled || !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	_, explicit := errors.AsType[*Error](err)
+	return !explicit
+}
 
 // StatusForbidsBody reports whether the HTTP status forbids a response body.
 // StatusForbidsBody 判断 HTTP 状态码是否禁止响应体。

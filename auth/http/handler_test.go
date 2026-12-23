@@ -179,6 +179,30 @@ func serve(r http.Handler, method, path, body string, mutate func(*http.Request)
 }
 
 func TestLogin(t *testing.T) {
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		opts := testOptions(authhttp.LoginAuthenticatorFunc(func(request context.Context, _, _ string) (string, bool, error) {
+			cancel()
+			child, stop := context.WithCancel(request)
+			stop()
+			return "", false, child.Err()
+		}))
+		manager := &stubManager{}
+		r := mustNewTestRouter(t, manager, opts)
+		req := httptest.NewRequestWithContext(ctx, "POST", "/auth/login", strings.NewReader(`{"persistence":"session"}`))
+		req.Header.Set("Content-Type", "application/json")
+		var rec httptest.ResponseRecorder
+		r.ServeHTTP(&rec, req)
+		if rec.Code != 0 || manager.issueCalls != 0 {
+			t.Fatalf("canceled login: status=%d issued=%d", rec.Code, manager.issueCalls)
+		}
+		w := serve(r, "POST", "/auth/login", `{"persistence":"session"}`, func(req *http.Request) {
+			req.Header.Set("Content-Type", "application/json")
+		})
+		assertErrorResponse(t, w, 500, "auth_error", "auth failed")
+	})
+
 	t.Run("success", func(t *testing.T) {
 		now := time.Now().UTC()
 		manager := issuingManager(now)
@@ -279,14 +303,16 @@ func TestLogin(t *testing.T) {
 		}
 		r := mustNewTestRouter(t, manager, opts)
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		req := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"username":"admin","password":"secret","persistence":"persistent"}`)).WithContext(ctx)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/auth/login", strings.NewReader(`{"username":"admin","password":"secret","persistence":"persistent"}`))
 		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		r.ServeHTTP(rec, req)
+		var rec httptest.ResponseRecorder
+		r.ServeHTTP(&rec, req)
 
-		assertErrorResponse(t, rec, http.StatusInternalServerError, "auth_event_error", "auth event failed")
+		if rec.Code != 0 || rec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("cancellation wrote a response: %d %v", rec.Code, rec.Header())
+		}
 		if manager.revokeRefresh != "refresh" {
 			t.Fatalf("expected issued refresh token to be revoked, got %q", manager.revokeRefresh)
 		}
@@ -587,6 +613,15 @@ func TestRefreshCookiePath(t *testing.T) {
 			},
 			wantRefreshPath: "/auth",
 			loginPath:       "/auth/login",
+		},
+		{
+			name: "matched_prefix",
+			options: authhttp.Options{
+				BasePath:           new("/tenants/{tenant}/auth"),
+				LoginAuthenticator: stubAuthenticator("admin", "secret", "user-1"),
+			},
+			wantRefreshPath: "/tenants/acme/auth",
+			loginPath:       "/tenants/acme/auth/login",
 		},
 		{
 			name: "explicit_root",

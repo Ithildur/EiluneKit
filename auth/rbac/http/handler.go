@@ -107,47 +107,32 @@ func (h *Handler) Routes() []routes.Route {
 		routes.DefaultTags("auth"),
 		routes.DefaultAuth(routes.AuthPublic),
 	)
-	loginOpts := []routes.RouteOption{
+	authRoutes.Post("/login", "Login", h.handleLogin,
 		routes.OperationID("rbacLogin"),
 		routes.JSONBody(routes.SchemaOf[loginRequest]("RBACLoginRequest"), true),
 		routes.JSONResponse(http.StatusOK, "Authenticated", routes.SchemaOf[tokenResponse]("RBACTokenResponse")),
-		authroute.Errors(400, 401, 413, 415, 429, 500, 503),
-	}
-	if rate := authhttp.LoginRateLimit(h.options.RateLimit); rate != nil {
-		loginOpts = append(loginOpts, routes.Use(rate))
-	}
-	jsonBody := routes.Use(middleware.LimitBody(h.options.MaxBodyBytes), middleware.RequireJSONBody)
-	loginOpts = append(loginOpts, jsonBody)
-	if h.captcha != nil {
-		loginOpts = append(loginOpts,
-			routes.Use(h.captcha),
-			routes.Parameters(routes.Parameter{
-				Name: captchahttp.TokenHeader, In: routes.ParameterHeader, Required: true,
-				Schema: routes.SchemaOf[string](""),
-			}),
-			authroute.Errors(403),
-		)
-	}
-	authRoutes.Post("/login", "Login", authroute.JSON(h.handleLogin), loginOpts...)
-	authRoutes.Post("/refresh", "Refresh access token", authroute.JSON(h.handleRefresh),
+		authroute.PasswordLogin(h.options.MaxBodyBytes, authhttp.LoginRateLimit(h.options.RateLimit), h.captcha),
+	)
+	limit := routes.Use(middleware.LimitBody(h.options.MaxBodyBytes))
+	authRoutes.Post("/refresh", "Refresh access token", h.handleRefresh,
 		routes.OperationID("rbacRefresh"),
 		routes.JSONBody(routes.SchemaOf[refreshRequest]("RBACRefreshRequest"), true),
 		routes.JSONResponse(http.StatusOK, "Access token refreshed", routes.SchemaOf[tokenResponse]("RBACTokenResponse")),
-		authroute.Errors(400, 401, 413, 415, 500, 503),
-		jsonBody,
+		authroute.ErrorResponses(400, 401, 413, 415, 500, 503),
+		limit,
 	)
-	authRoutes.Post("/logout", "Logout", authroute.JSON(h.handleLogout),
+	authRoutes.Post("/logout", "Logout", h.handleLogout,
 		routes.OperationID("rbacLogout"),
 		routes.JSONBody(routes.SchemaOf[logoutRequest]("RBACLogoutRequest"), true),
 		routes.EmptyResponse(http.StatusNoContent, "Logged out"),
-		authroute.Errors(400, 401, 413, 415, 500, 503),
-		jsonBody,
+		authroute.ErrorResponses(400, 401, 413, 415, 500, 503),
+		limit,
 	)
 	authRoutes.Get("/me", "Current user", h.handleMe,
 		routes.OperationID("rbacCurrentPrincipal"),
 		routes.JSONResponse(http.StatusOK, "Current principal", routes.SchemaOf[principalResponse]("RBACPrincipalResponse")),
 		routes.Auth(routes.AuthRequired),
-		authroute.Errors(401, 500, 503),
+		authroute.ErrorResponses(401, 500, 503),
 		routes.Security(authroute.Bearer()),
 		routes.Use(h.middleware.RequireAuth()),
 	)
@@ -155,26 +140,26 @@ func (h *Handler) Routes() []routes.Route {
 	if h.options.Passkeys != nil {
 		authRoutes.Add(h.passkeyRoutes()...)
 	}
-	return authroute.Routes(authRoutes, *h.options.BasePath)
+	return authRoutes.RoutesAt(*h.options.BasePath)
 }
 
 func (h *Handler) handleLogin(ctx context.Context, req loginRequest) (tokenResponse, error) {
-	persistence := strings.ToLower(strings.TrimSpace(req.Persistence))
-	if persistence != "session" && persistence != "persistent" {
-		return tokenResponse{}, routes.Error(http.StatusBadRequest, "invalid_persistence", "persistence must be session or persistent")
+	sessionOnly, err := authroute.ParsePersistence(req.Persistence)
+	if err != nil {
+		return tokenResponse{}, err
 	}
 	lockoutKey, err := h.lockoutKey(routes.HTTP(ctx).Request, req.Username)
 	if err != nil {
-		return tokenResponse{}, routes.Error(authFailure(err))
+		return tokenResponse{}, mapAuthError(ctx, err)
 	}
 	tokens, ok, err := h.auth.Login(ctx, corerbac.LoginRequest{
 		Username:    req.Username,
 		Password:    req.Password,
-		SessionOnly: persistence == "session",
+		SessionOnly: sessionOnly,
 		LockoutKey:  lockoutKey,
 	})
 	if err != nil {
-		return tokenResponse{}, routes.Error(authFailure(err))
+		return tokenResponse{}, mapAuthError(ctx, err)
 	}
 	if !ok {
 		return tokenResponse{}, routes.Error(http.StatusUnauthorized, "unauthorized", "invalid credentials")
@@ -185,7 +170,7 @@ func (h *Handler) handleLogin(ctx context.Context, req loginRequest) (tokenRespo
 func (h *Handler) handleRefresh(ctx context.Context, req refreshRequest) (tokenResponse, error) {
 	result, ok, err := h.auth.Refresh(ctx, req.RefreshToken)
 	if err != nil {
-		return tokenResponse{}, refreshFailure(err)
+		return tokenResponse{}, mapRefreshError(ctx, err)
 	}
 	if !ok {
 		return tokenResponse{}, routes.Error(http.StatusUnauthorized, "unauthorized", "refresh token invalid")
@@ -195,16 +180,16 @@ func (h *Handler) handleRefresh(ctx context.Context, req refreshRequest) (tokenR
 
 func (h *Handler) handleLogout(ctx context.Context, req logoutRequest) (struct{}, error) {
 	if err := h.auth.Logout(ctx, req.RefreshToken); err != nil {
-		return struct{}{}, refreshFailure(err)
+		return struct{}{}, mapRefreshError(ctx, err)
 	}
 	return struct{}{}, nil
 }
 
-func refreshFailure(err error) error {
+func mapRefreshError(ctx context.Context, err error) error {
 	if errors.Is(err, corerbac.ErrRefreshTokenRequired) {
 		return routes.Error(http.StatusBadRequest, "missing_refresh_token", "refresh token is required")
 	}
-	return routes.Error(authFailure(err))
+	return mapAuthError(ctx, err)
 }
 
 func (h *Handler) handleMe(ctx context.Context, _ struct{}) (principalResponse, error) {

@@ -10,6 +10,10 @@ Use it for applications that need multiple users, role checks, scope checks, or 
 
 ## Client session flow
 
+Password login, refresh and logout use typed JSON binding. A missing, null or malformed body returns `400 invalid_json`.
+
+If the request is canceled and authentication or bearer validation returns or wraps `context.Canceled`, no response is written. With a live request, a canceled child context still produces `500 auth_error` during password verification or `500 auth_event_error` in a login hook. [Failed revocations](../README.md) are logged independently.
+
 The client sends and receives refresh tokens in JSON. The examples use the default paths and placeholder tokens.
 
 ### Login
@@ -108,7 +112,7 @@ if err != nil {
 
 ## Recommended Stack
 
-Login is rate-limited to five requests per minute per client IP prefix (IPv4 /24, IPv6 /40) by default. `Options.RateLimit` uses the same options as `auth/http`; set `Disabled` when an outer limiter owns this policy. Trusted proxies and client IP headers inherit from the handler unless overridden in the rate-limit options. Refresh and other endpoints do not use this login limiter.
+Login is rate-limited to five requests per minute per client IP prefix (IPv4 /24, IPv6 /40) by default. `Options.RateLimit` uses the same options as `auth/http`; set `Disabled` when an outer limiter owns this policy. Trusted proxies and client IP headers inherit from the handler unless overridden in the rate-limit options. Refresh and other endpoints do not use this login limiter. Password login and passkey ceremonies declare an explicit 429 in OpenAPI only when the limiter is enabled.
 
 Credential, lockout, and capacity rejections all return the same `401 unauthorized` response with `invalid credentials`, without distinct response headers. Rate limiting independently returns `429 rate_limited`. Backend failures retain their normal error responses. Timing is not equalized, and `auth.RejectNewKeys` can reject valid credentials when full. See [lockout capacity policies](../README.md#service-setup).
 

@@ -10,6 +10,7 @@ import (
 	authsession "github.com/Ithildur/EiluneKit/auth/session"
 	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/http/routes"
+	"github.com/Ithildur/EiluneKit/internal/authroute"
 )
 
 // ErrAccessTokenValidatorMissing means a Bearer middleware was built without a validator.
@@ -63,7 +64,7 @@ func bearerMiddleware(auth AccessTokenValidator, optional bool) routes.Middlewar
 			}
 			ctx, err := bearerContext(r.Context(), auth, header)
 			if err != nil {
-				writeAuthFailure(w, err)
+				authroute.WriteError(w, mapAuthError(r.Context(), err))
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(ctx))
@@ -71,12 +72,10 @@ func bearerMiddleware(auth AccessTokenValidator, optional bool) routes.Middlewar
 	}
 }
 
-var errMissingBearer = errors.New("missing or invalid bearer token")
-
 func bearerContext(ctx context.Context, auth AccessTokenValidator, header string) (context.Context, error) {
-	token, ok := parseBearerHeader(header)
-	if !ok {
-		return nil, errMissingBearer
+	token, err := authroute.BearerToken(header)
+	if err != nil {
+		return nil, err
 	}
 	claims, ok, err := auth.ValidateAccessToken(ctx, token)
 	if err != nil {
@@ -113,7 +112,7 @@ func RequireAPIKey(auth APIKeyValidator, header string) (func(stdhttp.Handler) s
 			ok, err := auth.ValidateAPIKey(r.Context(), key)
 			switch {
 			case err != nil:
-				writeAuthFailure(w, err)
+				authroute.WriteError(w, mapAuthError(r.Context(), err))
 				return
 			case !ok:
 				response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "api key invalid")
@@ -149,12 +148,4 @@ func (h *Handler) requireRefreshCookie() func(stdhttp.Handler) stdhttp.Handler {
 func refreshTokenFromContext(ctx context.Context) (string, bool) {
 	refresh, ok := ctx.Value(refreshTokenContextKey{}).(string)
 	return refresh, ok && refresh != ""
-}
-
-func parseBearerHeader(header string) (string, bool) {
-	parts := strings.Fields(header)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", false
-	}
-	return parts[1], true
 }

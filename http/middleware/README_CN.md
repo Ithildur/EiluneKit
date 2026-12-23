@@ -35,6 +35,8 @@ if err != nil {
 
 `AccessLog` 使用同一 context，通过 `slog` 记录状态码、耗时毫秒数、方法、路径和客户端信息。Logger 为 nil 时禁用访问日志。`Skip` 和 `MinLevel` 控制输出；使用转发头中的客户端地址需要配置可信代理。
 
+处理函数正常返回时，如果请求上下文已取消，且未写出最终响应、未接管连接，`AccessLog` 会以 INFO 级别记录 `canceled: true` 和 `status: 0`。`Skip` 收到 0，`MinLevel` 仍生效。0 仅用于日志。已观察到最终状态码时，沿用该状态码和对应级别。仅凭上下文取消无法判断取消由谁发起。
+
 handler 因 panic 退出时也会记录访问日志，包括 `http.ErrAbortHandler`。这类记录使用 error 级别，包含 `aborted: true`；状态码为观察到的最终状态，未观察到最终状态时为 `0`，不会因 panic 虚构 500 或 200。普通响应保留原有字段和级别。`Skip` 和 `MinLevel` 同样适用于中止记录，因此 `Skip` 可能收到状态 `0`。panic 原样传播。
 
 ## Panic 恢复

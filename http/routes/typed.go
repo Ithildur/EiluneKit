@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -15,14 +14,6 @@ import (
 	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
-type httpError struct {
-	status  int
-	code    string
-	message string
-}
-
-func (e *httpError) Error() string { return e.message }
-
 // Error returns an error that exposes code and message to the client of a typed endpoint.
 // Wrapping with %w preserves the response. Statuses outside 400–599 produce an internal error.
 // Error 返回可将 code 和 message 发送给客户端的强类型端点错误。
@@ -31,44 +22,39 @@ func Error(status int, code, message string) error {
 	if status < 400 || status > 599 {
 		return fmt.Errorf("routes: invalid HTTP error status %d", status)
 	}
-	return &httpError{status: status, code: code, message: message}
+	return &httproute.Error{Status: status, Code: code, Message: message}
 }
 
 func writeHandlerError(w http.ResponseWriter, err error) {
-	if e, ok := errors.AsType[*httpError](err); ok {
-		response.WriteJSONError(w, e.status, e.code, e.message)
+	if e, ok := errors.AsType[*httproute.Error](err); ok {
+		response.WriteJSONError(w, e.Status, e.Code, e.Message)
 		return
 	}
 	response.WriteJSONError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 }
 
-// Status sets a typed endpoint's success status in HTTP and OpenAPI.
-// Registration panics for non-2xx statuses, legacy handlers, or a result other than struct{} for 204 or 205.
-// Status 设置强类型端点的 HTTP 和 OpenAPI 成功状态码。
-// 状态码超出 2xx、用于旧版处理函数或 204、205 的返回类型不是 struct{} 时，注册会 panic。
-func Status(status int) RouteOption {
+// SuccessStatus sets the default 2xx status for HTTP and OpenAPI.
+// It panics for raw handlers or non-2xx codes. Status 204 or 205 requires a struct{} result.
+// SuccessStatus 设置 HTTP 和 OpenAPI 的默认 2xx 状态码。
+// 用于原生处理函数或指定非 2xx 状态码时 panic。204 和 205 要求返回 struct{}。
+func SuccessStatus(status int) RouteOption {
 	return func(r *Route) {
-		h, ok := r.Handler.(*modelHandler)
-		if !ok {
-			panic("routes: Status requires a typed endpoint")
-		}
+		h := r.typed()
 		if status < 200 || status > 299 {
 			panic(fmt.Sprintf("routes: %s %s: invalid success status %d", r.Method, r.Path, status))
 		}
 		h.status = status
-		// During registration, finalize only after all response options have run.
-		// 注册期间要等所有响应选项生效后再生成契约。
-		if h.responseType != nil {
-			h.finalizeResponses(r)
-		}
+		r.Handler = h
 	}
 }
 
 // Handle registers a JSON endpoint. Req is a struct with path, query, header or json tags.
 // Use struct{} for no input. A struct{} result defaults to 204 without a body, other results to 200 JSON.
+// Returning context.Canceled or wrapping it after request cancellation skips the response.
 // Invalid models panic at registration. Path names are checked at mount.
 // Handle 注册 JSON 端点。Req 是带 path、query、header 或 json 标签的结构体。
 // 无输入时使用 struct{}。返回类型为 struct{} 时默认发送 204 空响应，其他类型默认返回 200 JSON。
+// 请求已取消且处理函数返回 context.Canceled 或其包装错误时，不写入响应。
 // 无效模型在注册时 panic，路径参数名在挂载时检查。
 func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(context.Context, Req) (Resp, error), opts ...RouteOption) {
 	if fn == nil {
@@ -76,7 +62,7 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 	}
 	route := Route{Method: method, Path: path, Summary: summary}
 	var defaults Req
-	input, err := compileInput(&route, reflect.ValueOf(&defaults).Elem())
+	input, err := compileBinder(&route, reflect.ValueOf(&defaults).Elem())
 	if err != nil {
 		panic(fmt.Sprintf("routes: %s %s: %v", method, path, err))
 	}
@@ -85,86 +71,103 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 		panic(fmt.Sprintf("routes: %s %s: response: %v", method, path, err))
 	}
 	route.addErrorResponses(&input)
-	handler := &modelHandler{paths: input.paths, status: http.StatusOK}
+	handler := typedHandler{paths: input.paths, responseType: result, status: http.StatusOK}
 	if result == reflect.TypeFor[struct{}]() {
 		handler.status = http.StatusNoContent
 	}
-	// Options may clone the route. The shared function must use the serving copy's options.
-	// 路由选项可能复制路由，共享函数必须使用当前副本的配置。
-	handler.serve = func(w http.ResponseWriter, r *http.Request, cfg modelOptions) error {
+	handler.serve = func(w http.ResponseWriter, r *http.Request, cfg typedOptions) error {
 		req, failure := input.bind(r, defaults)
 		if failure != nil {
-			return failure.responseError(r, cfg.mapBindingError)
+			if httproute.RequestCanceled(r.Context(), failure.Err) {
+				return nil
+			}
+			return failure.mapError(r, cfg.mapBindingError)
 		}
 		ctx := &handlerContext{Context: r.Context(), Request: r, status: cfg.status}
 		out, err := fn(ctx, req)
 		if err != nil {
+			if httproute.RequestCanceled(ctx, err) {
+				return nil
+			}
 			return err
 		}
 		httproute.WriteJSON(w, ctx.status, out, ctx.header)
 		return nil
 	}
 	route.Handler = handler
-	applyOptions(&route, opts)
-	owned := route.Clone()
-	if h, ok := owned.Handler.(*modelHandler); ok {
-		handler = h
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&route)
+		}
 	}
-	handler.responseType = result
-	handler.finalizeResponses(&owned)
-	b.addOwned(owned)
+	if err := route.typed().validateResponses(route); err != nil {
+		panic(fmt.Sprintf("routes: %s %s: %v", method, path, err))
+	}
+	b.Add(route)
 }
 
-func (h *modelHandler) finalizeResponses(r *Route) {
-	status := h.status
-	if httproute.StatusForbidsBody(status) && h.responseType != reflect.TypeFor[struct{}]() {
-		panic(fmt.Sprintf("routes: %s %s: status %d requires a struct{} result", r.Method, r.Path, status))
+func (r Route) typed() typedHandler {
+	h, ok := r.Handler.(typedHandler)
+	if !ok {
+		panic("routes: expected a typed endpoint")
 	}
-	// net/http omits the body for every HEAD response, including errors.
-	// net/http 省略所有 HEAD 响应的响应体，包括错误响应。
-	head := strings.EqualFold(strings.TrimSpace(r.Method), http.MethodHead)
+	return h
+}
+
+func (h typedHandler) validateResponses(r Route) error {
+	if httproute.StatusForbidsBody(h.status) && h.responseType != reflect.TypeFor[struct{}]() {
+		return fmt.Errorf("status %d requires a struct{} result", h.status)
+	}
 	for code, resp := range r.Responses {
-		if len(resp.Content) == 0 {
-			continue
+		if len(resp.Content) != 0 && httproute.ResponseKeyForbidsBody(code) {
+			return fmt.Errorf("status %s cannot have a response body", code)
 		}
-		if httproute.ResponseKeyForbidsBody(code) {
-			panic(fmt.Sprintf("routes: %s %s: status %s cannot have a response body", r.Method, r.Path, code))
+	}
+	if resp, ok := r.Responses[strconv.Itoa(h.status)]; ok && len(resp.Content) == 0 &&
+		!r.isHead() && !httproute.StatusForbidsBody(h.status) {
+		return fmt.Errorf("status %d requires a response body", h.status)
+	}
+	return nil
+}
+
+func (r Route) isHead() bool {
+	return strings.EqualFold(strings.TrimSpace(r.Method), http.MethodHead)
+}
+
+// ResolvedResponses returns an independent response contract, including the
+// inferred success response. Typed HEAD responses omit all bodies.
+// ResolvedResponses 返回独立的响应契约，包含推导的成功响应。
+// 强类型 HEAD 响应省略所有响应体。
+func (r Route) ResolvedResponses() (map[string]Response, error) {
+	h, typed := r.Handler.(typedHandler)
+	if !typed {
+		return cloneResponses(r.Responses), nil
+	}
+	if err := h.validateResponses(r); err != nil {
+		return nil, err
+	}
+	out := cloneResponses(r.Responses)
+	if out == nil {
+		out = make(map[string]Response)
+	}
+	code := strconv.Itoa(h.status)
+	if _, ok := out[code]; !ok {
+		resp := Response{Description: cmp.Or(http.StatusText(h.status), "Success")}
+		if !httproute.StatusForbidsBody(h.status) {
+			resp.Content = Content{jsonMediaType: {Type: h.responseType}}
 		}
-		if head {
+		out[code] = resp
+	}
+	if r.isHead() {
+		for code, resp := range out {
 			resp.Content = nil
-			r.Responses[code] = resp
+			out[code] = resp
 		}
 	}
-	if prev := h.inferredStatus; prev != 0 {
-		// Callers can also edit Responses directly on a route copy.
-		// 调用方也可以直接修改路由副本的 Responses。
-		code := strconv.Itoa(prev)
-		old, inferred := r.Responses[code], h.successResponse(prev, head)
-		if old.Description == inferred.Description && len(old.Headers) == 0 && maps.Equal(old.Content, inferred.Content) {
-			delete(r.Responses, code)
-		}
-		h.inferredStatus = 0
-	}
-	code := strconv.Itoa(status)
-	if declared, ok := r.Responses[code]; ok {
-		if !head && !httproute.StatusForbidsBody(status) && len(declared.Content) == 0 {
-			panic(fmt.Sprintf("routes: %s %s: status %d requires a response body", r.Method, r.Path, status))
-		}
-		return
-	}
-	Respond(code, h.successResponse(status, head))(r)
-	h.inferredStatus = status
+	return out, nil
 }
 
-func (h *modelHandler) successResponse(status int, head bool) Response {
-	resp := Response{Description: cmp.Or(http.StatusText(status), "Success")}
-	if !head && !httproute.StatusForbidsBody(status) {
-		resp.Content = Content{jsonMediaType: {Type: h.responseType}}
-	}
-	return resp
-}
-
-func (r *Route) addErrorResponses(input *inputPlan) {
+func (r *Route) addErrorResponses(input *binder) {
 	schema := SchemaOf[response.ErrorResponse]("")
 	content := Content{jsonMediaType: schema}
 	Respond("4XX", Response{Description: "Client error", Content: content})(r)
@@ -173,10 +176,10 @@ func (r *Route) addErrorResponses(input *inputPlan) {
 		JSONResponse(status, http.StatusText(status), schema)(r)
 	}
 	add(http.StatusInternalServerError)
-	if input.bodyPtr != nil || len(input.fields) != 0 {
+	if input.bodyPtrType != nil || len(input.params) != 0 {
 		add(http.StatusBadRequest)
 	}
-	if input.bodyPtr != nil {
+	if input.bodyPtrType != nil {
 		add(http.StatusRequestEntityTooLarge)
 		add(http.StatusUnsupportedMediaType)
 	}
@@ -212,32 +215,50 @@ func (b *Blueprint) Delete[Req, Resp any](path, summary string, fn func(context.
 	b.Handle(http.MethodDelete, path, summary, fn, opts...)
 }
 
-type modelHandler struct {
-	modelOptions
-	paths          []string
-	serve          func(http.ResponseWriter, *http.Request, modelOptions) error
-	responseType   reflect.Type
-	inferredStatus int
+// Options replace the value in Route.Handler, so mounted copies keep their configuration.
+// 选项替换 Route.Handler 中的值，已挂载的副本保留原配置。
+type typedHandler struct {
+	typedOptions
+	paths        []string
+	serve        func(http.ResponseWriter, *http.Request, typedOptions) error
+	responseType reflect.Type
 }
 
-type modelOptions struct {
+type typedOptions struct {
 	status          int
 	mapBindingError BindingErrorMapper
 }
 
-func (h *modelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if err := h.serve(w, r, h.modelOptions); err != nil {
+func (h typedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := h.serve(w, r, h.typedOptions); err != nil {
 		writeHandlerError(w, err)
 	}
 }
 
-func (h *modelHandler) bindPath(path string) (http.HandlerFunc, error) {
+func (h typedHandler) validatePath(path string, params []Parameter) error {
 	names := pathParamNames(path)
-	if len(h.paths) != len(names) {
-		return nil, fmt.Errorf("model expects path parameters %q, route has %q", h.paths, names)
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if seen[name] {
+			return fmt.Errorf("duplicate path param %q", name)
+		}
+		seen[name] = true
 	}
-	if err := checkPathParams(names, h.paths); err != nil {
-		return nil, err
+	for _, name := range h.paths {
+		if !seen[name] {
+			return fmt.Errorf("model path parameter %q is absent from the route", name)
+		}
+		delete(seen, name)
 	}
-	return h.ServeHTTP, nil
+	// Middleware may consume parameters declared outside the request model.
+	// 中间件可使用请求模型之外显式声明的参数。
+	for _, param := range params {
+		if param.In == ParameterPath {
+			delete(seen, param.Name)
+		}
+	}
+	for name := range seen {
+		return fmt.Errorf("undeclared path parameter %q", name)
+	}
+	return nil
 }

@@ -132,7 +132,7 @@ func (s *Store) UserVersion(ctx context.Context, userID string) (int64, error) {
 		return 0, nil
 	}
 	if err != nil {
-		return 0, authstore.ErrStoreUnavailable
+		return 0, commandError(err)
 	}
 	version, convErr := strconv.ParseInt(val, 10, 64)
 	if convErr != nil {
@@ -155,10 +155,7 @@ func (s *Store) BumpUserVersion(ctx context.Context, userID string) (int64, erro
 	ctx, cancel := context.WithTimeout(ctx, s.writeTimeout)
 	defer cancel()
 	version, err := s.client.Incr(ctx, s.userVersionKey(userID)).Result()
-	if err != nil {
-		return 0, authstore.ErrStoreUnavailable
-	}
-	return version, nil
+	return version, commandError(err)
 }
 
 // CreateSession atomically stores a session within the per-user limit.
@@ -201,7 +198,7 @@ func (s *Store) CreateSession(ctx context.Context, sessionID string, state auths
 		s.sessionKey(""),
 	).Int()
 	if err != nil {
-		return authstore.ErrStoreUnavailable
+		return commandError(err)
 	}
 	switch res {
 	case 1:
@@ -228,7 +225,7 @@ func (s *Store) Session(ctx context.Context, sessionID string) (authstore.Sessio
 	defer cancel()
 	values, err := s.client.HGetAll(ctx, s.sessionKey(sessionID)).Result()
 	if err != nil {
-		return authstore.SessionState{}, false, authstore.ErrStoreUnavailable
+		return authstore.SessionState{}, false, commandError(err)
 	}
 	return sessionFromHash(values)
 }
@@ -291,7 +288,7 @@ func (s *Store) RotateRefresh(ctx context.Context, sessionID, userID string, exp
 		now.UnixMilli(),
 	).Result()
 	if err != nil {
-		return false, authstore.ErrStoreUnavailable
+		return false, commandError(err)
 	}
 	value, ok := res.(int64)
 	if !ok {
@@ -316,19 +313,16 @@ func (s *Store) RevokeSession(ctx context.Context, sessionID string) error {
 
 	userID, err := s.client.HGet(ctx, s.sessionKey(sessionID), sessionFieldUserID).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
-		return authstore.ErrStoreUnavailable
+		return commandError(err)
 	}
 
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
-		if err := s.client.Del(ctx, s.sessionKey(sessionID)).Err(); err != nil {
-			return authstore.ErrStoreUnavailable
-		}
-		return nil
+		return commandError(s.client.Del(ctx, s.sessionKey(sessionID)).Err())
 	}
 
 	now := time.Now().UTC()
-	if _, err := revokeSessionScript.Run(
+	err = revokeSessionScript.Run(
 		ctx,
 		s.client,
 		[]string{s.sessionKey(sessionID), s.userSessionsKey(userID)},
@@ -336,10 +330,8 @@ func (s *Store) RevokeSession(ctx context.Context, sessionID string) error {
 		sessionIndexTTLGrace.Milliseconds(),
 		now.Unix(),
 		now.UnixMilli(),
-	).Result(); err != nil {
-		return authstore.ErrStoreUnavailable
-	}
-	return nil
+	).Err()
+	return commandError(err)
 }
 
 // Sessions returns stored, unexpired sessions for userID.
@@ -360,7 +352,7 @@ func (s *Store) Sessions(ctx context.Context, userID string) ([]authstore.Sessio
 
 	key := s.userSessionsKey(userID)
 	if err := s.trimSessionIndex(ctx, key, now); err != nil {
-		return nil, authstore.ErrStoreUnavailable
+		return nil, commandError(err)
 	}
 	ids, err := s.client.ZRangeArgs(ctx, redis.ZRangeArgs{
 		Key:     key,
@@ -369,7 +361,7 @@ func (s *Store) Sessions(ctx context.Context, userID string) ([]authstore.Sessio
 		ByScore: true,
 	}).Result()
 	if err != nil {
-		return nil, authstore.ErrStoreUnavailable
+		return nil, commandError(err)
 	}
 
 	reads := make([]*redis.MapStringStringCmd, len(ids))
@@ -378,7 +370,7 @@ func (s *Store) Sessions(ctx context.Context, userID string) ([]authstore.Sessio
 		reads[i] = pipe.HGetAll(ctx, s.sessionKey(sessionID))
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
-		return nil, authstore.ErrStoreUnavailable
+		return nil, commandError(err)
 	}
 
 	out := make([]authstore.SessionInfo, 0, len(ids))
@@ -400,7 +392,7 @@ func (s *Store) Sessions(ctx context.Context, userID string) ([]authstore.Sessio
 	}
 	if len(stale) > 0 {
 		if err := s.trimSessionIndex(ctx, key, now, stale...); err != nil {
-			return nil, authstore.ErrStoreUnavailable
+			return nil, commandError(err)
 		}
 	}
 	return out, nil
@@ -424,7 +416,7 @@ func (s *Store) ClearUserSessions(ctx context.Context, userID string) error {
 	key := s.userSessionsKey(userID)
 	ids, err := s.client.ZRange(ctx, key, 0, -1).Result()
 	if err != nil {
-		return authstore.ErrStoreUnavailable
+		return commandError(err)
 	}
 	if len(ids) == 0 {
 		return nil
@@ -439,10 +431,8 @@ func (s *Store) ClearUserSessions(ctx context.Context, userID string) error {
 	// EVAL avoids a NOSCRIPT retry after the transaction has already deleted the records.
 	// EVAL 避免事务已删除记录后再因 NOSCRIPT 重试脚本。
 	pipe.Eval(ctx, trimSessionIndexLua, []string{key}, trimIndexArgs(now, ids)...)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return authstore.ErrStoreUnavailable
-	}
-	return nil
+	_, err = pipe.Exec(ctx)
+	return commandError(err)
 }
 
 // ClearAllSessions removes all stored sessions.
@@ -459,10 +449,7 @@ func (s *Store) ClearAllSessions(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, s.writeTimeout)
 	defer cancel()
 	prefix := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`).Replace(s.prefix)
-	if err := s.deleteKeysByPattern(ctx, prefix+"sessions:*"); err != nil {
-		return authstore.ErrStoreUnavailable
-	}
-	return nil
+	return commandError(s.deleteKeysByPattern(ctx, prefix+"sessions:*"))
 }
 
 func (s *Store) deleteKeysByPattern(ctx context.Context, pattern string) error {
@@ -482,6 +469,18 @@ func (s *Store) deleteKeysByPattern(ctx context.Context, pattern string) error {
 			return nil
 		}
 	}
+}
+
+// Preserve cancellation without exposing Redis error details.
+// 保留取消语义，避免暴露 Redis 错误详情。
+func commandError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	return authstore.ErrStoreUnavailable
 }
 
 func (s *Store) userVersionKey(userID string) string {

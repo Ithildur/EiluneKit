@@ -13,6 +13,10 @@ import (
 )
 
 func TestHTTPResponse(t *testing.T) {
+	for _, status := range []int{199, 600} {
+		mustPanic(t, func() { new(routes.HTTPState).SetStatus(status) })
+	}
+
 	type input struct {
 		ID string `path:"id"`
 	}
@@ -51,11 +55,8 @@ func TestHTTPResponse(t *testing.T) {
 			return math.NaN(), nil
 		}
 		return 42, nil
-	}, routes.Status(http.StatusAccepted))
-	handler, err := routes.NewHandler(api.Routes(), routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, routes.SuccessStatus(http.StatusAccepted))
+	handler := mustHandler(t, api.Routes())
 	for _, tc := range []struct {
 		id                 string
 		status             int
@@ -90,57 +91,5 @@ func TestHTTPResponse(t *testing.T) {
 				t.Fatalf("got %d %s %v", res.StatusCode, w.Body, res.Header)
 			}
 		})
-	}
-}
-
-func TestHTTPInvalidStatus(t *testing.T) {
-	api := routes.NewBlueprint()
-	api.Get("/", "", func(ctx context.Context, _ struct{}) (string, error) {
-		h := routes.HTTP(ctx)
-		for _, status := range []int{199, 600} {
-			mustPanic(t, func() { h.SetStatus(status) })
-		}
-		return "ok", nil
-	})
-	handler, err := routes.NewHandler(api.Routes(), routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
-	if w.Code != http.StatusOK || w.Body.String() != `"ok"` {
-		t.Fatalf("unexpected response after rejected status: %d %s", w.Code, w.Body)
-	}
-}
-
-func TestHTTPEmptyResult(t *testing.T) {
-	api := routes.NewBlueprint()
-	api.Post("/logout", "", func(ctx context.Context, _ struct{}) (struct{}, error) {
-		h := routes.HTTP(ctx)
-		h.SetCookie(&http.Cookie{Name: "session", MaxAge: -1})
-		if h.Request.Header.Get("Accept") == "application/json" {
-			h.SetStatus(http.StatusOK)
-		}
-		return struct{}{}, nil
-	})
-	handler, err := routes.NewHandler(api.Routes(), routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		accept string
-		status int
-		body   string
-	}{
-		{"application/json", 200, "{}"},
-		{"", 204, ""},
-	} {
-		r := httptest.NewRequest(http.MethodPost, "/logout", nil)
-		r.Header.Set("Accept", tc.accept)
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != tc.status || w.Body.String() != tc.body || w.Header().Get("Set-Cookie") != "session=; Max-Age=0" {
-			t.Fatalf("got %d %s %v", w.Code, w.Body, w.Header())
-		}
 	}
 }

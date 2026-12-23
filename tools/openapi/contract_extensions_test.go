@@ -15,6 +15,24 @@ import (
 	"github.com/invopop/jsonschema"
 )
 
+type cyclicAlias string
+
+func (cyclicAlias) JSONSchemaAlias() any { return cyclicAlias("") }
+
+func TestAliasCycle(t *testing.T) {
+	type envelope struct {
+		Value cyclicAlias `json:"value"`
+	}
+	for _, ref := range []routes.SchemaRef{routes.SchemaOf[cyclicAlias](""), routes.SchemaOf[envelope]("")} {
+		r := routes.Route{Method: "GET", Path: "/", OperationID: "cycle"}
+		routes.JSONResponse(200, "Invalid", ref)(&r)
+		_, err := openapi.Generate([]routes.Route{r}, openapi.Options{Title: "API", Version: "1"})
+		if err == nil || !strings.Contains(err.Error(), "cyclic JSONSchemaAlias") {
+			t.Fatalf("expected alias cycle for %v, got %v", ref.Type, err)
+		}
+	}
+}
+
 type decimalQuantity uint64
 
 func (quantity decimalQuantity) MarshalJSON() ([]byte, error) {

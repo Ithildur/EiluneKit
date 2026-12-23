@@ -35,6 +35,8 @@ The list runs from top to bottom on entry and in reverse on exit. Request IDs pr
 
 `AccessLog` uses the same context and logs status, elapsed milliseconds, method, path, and client details through `slog`. A nil logger disables access logging. `Skip` and `MinLevel` control output; forwarded client addresses require configured trusted proxies.
 
+If the handler returns normally with a canceled request context and no final response or connection hijack, `AccessLog` records `canceled: true` and `status: 0` at INFO level. `Skip` receives 0 and `MinLevel` still applies. Zero is a log value only. An observed final status keeps its usual level. Cancellation alone does not identify who canceled the request.
+
 Access logs are also emitted when a handler exits through panic, including `http.ErrAbortHandler`. These records use error level and include `aborted: true`. The status is the observed final status, or `0` if no final status was observed; a panic does not invent a 500 or a 200. Ordinary responses keep their existing fields and levels. `Skip` and `MinLevel` apply to aborted records too; `Skip` may therefore receive status `0`. Panics propagate unchanged.
 
 ## Panic recovery

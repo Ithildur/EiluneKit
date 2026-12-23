@@ -10,6 +10,10 @@
 
 ## 客户端会话流程
 
+密码登录、刷新和退出使用强类型 JSON 绑定。缺少请求体、提交 `null` 或 JSON 格式错误时返回 `400 invalid_json`。
+
+请求已取消且认证或 Bearer 校验返回 `context.Canceled` 或其包装错误时，不写入响应。如果只有子上下文被取消，密码验证失败仍返回 `500 auth_error`，登录事件失败仍返回 `500 auth_event_error`。[补偿吊销失败](../README_CN.md)会单独记录日志。
+
 客户端通过 JSON 收发刷新令牌。以下示例使用默认路径和占位令牌。
 
 ### 登录
@@ -108,7 +112,7 @@ if err != nil {
 
 ## 推荐组合
 
-登录入口默认按客户端 IP 前缀（IPv4 /24、IPv6 /40）每分钟允许五次请求。`Options.RateLimit` 复用 `auth/http` 的配置；外层限流器负责此策略时，可设置 `Disabled`。限流配置未覆盖的可信代理和客户端 IP 头从 handler 继承。刷新和其他端点不使用此登录限流器。
+登录入口默认按客户端 IP 前缀（IPv4 /24、IPv6 /40）每分钟允许五次请求。`Options.RateLimit` 复用 `auth/http` 的配置；外层限流器负责此策略时，可设置 `Disabled`。限流配置未覆盖的可信代理和客户端 IP 头从 handler 继承。刷新和其他端点不使用此登录限流器。仅启用内置限流时，密码登录与通行密钥流程才在 OpenAPI 中显式声明 429。
 
 凭据错误、锁定和容量拒绝均返回相同的 `401 unauthorized`，消息为 `invalid credentials`，不附带可区分的响应头。独立限流返回 `429 rate_limited`。后端故障保持正常错误响应。耗时不做统一处理，`auth.RejectNewKeys` 在表满时可能拒绝正确凭据。容量策略见 [Service 配置](../README_CN.md)。
 

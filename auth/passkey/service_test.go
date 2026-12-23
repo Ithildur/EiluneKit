@@ -467,8 +467,12 @@ func TestHTTPAdapters(t *testing.T) {
 				}
 				routeList = h.Routes()
 			}
-			if _, err := openapi.Generate(routeList, openapi.Options{Title: "Auth API", Version: "1"}); err != nil {
+			doc, err := openapi.Generate(routeList, openapi.Options{Title: "Auth API", Version: "1"})
+			if err != nil {
 				t.Fatal(err)
+			}
+			if bytes.Contains(doc, []byte(`"429":`)) {
+				t.Fatal("disabled login limiter declared a 429 response")
 			}
 			if err := routes.Mount(router, "", routeList); err != nil {
 				t.Fatal(err)

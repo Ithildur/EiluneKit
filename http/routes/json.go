@@ -10,17 +10,17 @@ import (
 	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
-func (p *inputPlan) compileBody(req reflect.Value, fields []reflect.StructField) (reflect.Type, error) {
+func (b *binder) compileBody(req reflect.Value, fields []reflect.StructField) (reflect.Type, error) {
 	body := req.Type()
-	if len(p.fields) != 0 {
+	if len(b.params) != 0 {
 		if httproute.HasJSONDecoder(req.Addr().Interface()) {
 			return nil, errors.New("custom request decoding requires a JSON-only model")
 		}
 		// Only mixed requests need a separate body type and a field mapping.
 		// 只有混合来源的请求需要单独的请求体类型和字段映射。
-		p.bodyFields = make([]int, len(fields))
+		b.bodyFields = make([]int, len(fields))
 		for i, f := range fields {
-			p.bodyFields[i] = f.Index[0]
+			b.bodyFields[i] = f.Index[0]
 		}
 		body = reflect.StructOf(fields)
 	}

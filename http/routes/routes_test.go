@@ -1,6 +1,7 @@
 package routes_test
 
 import (
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +14,10 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+func noContent(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil }
+
 func TestBlueprintRoutesAtComposesPaths(t *testing.T) {
-	blueprint := routes.NewBlueprintLegacy()
+	blueprint := routes.NewBlueprint()
 	blueprint.Add(routes.Route{Path: "/users"})
 
 	for _, test := range []struct {
@@ -37,8 +40,8 @@ func TestBlueprintRoutesAtComposesPaths(t *testing.T) {
 	}
 
 	id := routes.Parameter{Name: "id", In: routes.ParameterPath, Required: true, Schema: routes.SchemaOf[int64]("")}
-	blueprint.Get("/users/{id:[0-9]+}", "", func(http.ResponseWriter, *http.Request, string) {}, routes.Parameters(id))
-	if got := blueprint.RoutesAt("/api")[1].Parameters; len(got) != 1 || got[0] != id {
+	blueprint.Add(routes.Route{Path: "/items", Parameters: []routes.Parameter{id}})
+	if got := blueprint.RoutesAt("/api/{id:[0-9]+}")[1].Parameters; len(got) != 1 || got[0] != id {
 		t.Fatalf("explicit path metadata changed: %#v", got)
 	}
 }
@@ -54,17 +57,17 @@ func TestBlueprintComposition(t *testing.T) {
 			})
 		}
 	}
-	child := routes.NewBlueprintLegacy(
+	child := routes.NewBlueprint(
 		routes.DefaultTags("admin"),
 		routes.DefaultAuth(routes.AuthRequired),
 		routes.DefaultMiddleware(trace("child")),
 	)
-	child.Get("/users", "List users", func(w http.ResponseWriter, r *http.Request) {
+	child.Get("/users", "List users", func(context.Context, struct{}) (struct{}, error) {
 		calls = append(calls, "handler")
-		w.WriteHeader(http.StatusNoContent)
+		return struct{}{}, nil
 	}, routes.Tags("users"), routes.Use(trace("route")))
-	child.Get("/public", "", func(http.ResponseWriter, *http.Request) {}, routes.Auth(routes.AuthPublic))
-	parent := routes.NewBlueprintLegacy(routes.DefaultTags("api"), routes.DefaultMiddleware(trace("parent")))
+	child.Get("/public", "", noContent, routes.Auth(routes.AuthPublic))
+	parent := routes.NewBlueprint(routes.DefaultTags("api"), routes.DefaultMiddleware(trace("parent")))
 	parent.Include("/v1", child, routes.IncludeMiddleware(trace("include")))
 
 	got := parent.Routes()
@@ -87,10 +90,14 @@ func TestBlueprintComposition(t *testing.T) {
 }
 
 func TestMountUsesFinalPaths(t *testing.T) {
-	b := routes.NewBlueprintLegacy()
-	b.Get("", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusAccepted) })
-	b.Get("/", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	b.Get("/items/{id}", "", func(w http.ResponseWriter, r *http.Request, id string) { w.WriteHeader(http.StatusNoContent) })
+	b := routes.NewBlueprint()
+	b.Get("", "", noContent, routes.SuccessStatus(http.StatusAccepted))
+	b.Get("/", "", noContent)
+	b.Get("/items/{id}", "", func(context.Context, struct {
+		ID string `path:"id"`
+	}) (struct{}, error) {
+		return struct{}{}, nil
+	})
 	for _, mount := range []string{"prefix", "expanded", "include", "with-prefix"} {
 		t.Run(mount, func(t *testing.T) {
 			mux := chi.NewRouter()
@@ -101,7 +108,7 @@ func TestMountUsesFinalPaths(t *testing.T) {
 			case "expanded":
 				err = routes.Mount(mux, "", b.RoutesAt("/api"))
 			case "include":
-				parent := routes.NewBlueprintLegacy()
+				parent := routes.NewBlueprint()
 				parent.Include("/api", b)
 				err = parent.Mount(mux)
 			case "with-prefix":
@@ -142,10 +149,10 @@ func TestMountUsesFinalPaths(t *testing.T) {
 
 func TestMountRequiresExplicitRootPath(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	b := routes.NewBlueprintLegacy()
-	b.Get("", "", handler)
+	b := routes.NewBlueprint()
+	b.Get("", "", noContent)
 	mustPanic(t, func() { b.RoutesAt("") })
-	mustPanic(t, func() { routes.NewBlueprintLegacy().Include("", b) })
+	mustPanic(t, func() { routes.NewBlueprint().Include("", b) })
 	mustPanic(t, func() { routes.WithPrefix("", b.Routes()) })
 	if _, err := b.ExportJSON(); err == nil {
 		t.Fatal("JSON export accepted an empty final path")
@@ -192,9 +199,9 @@ func TestBlueprintIncludeOwnsRoutes(t *testing.T) {
 	})
 	for _, auth := range []routes.AuthRequirement{routes.AuthPublic, routes.AuthOptional} {
 		t.Run(string(auth), func(t *testing.T) {
-			child := routes.NewBlueprintLegacy()
-			child.Get("/items", "", func(http.ResponseWriter, *http.Request) {}, routes.Tags("child"), routes.Auth(auth))
-			parent := routes.NewBlueprintLegacy(routes.DefaultTags("parent"))
+			child := routes.NewBlueprint()
+			child.Get("/items", "", noContent, routes.Tags("child"), routes.Auth(auth))
+			parent := routes.NewBlueprint(routes.DefaultTags("parent"))
 			parent.Include("/first", child, routes.IncludeTags("included"), routes.IncludeAuth(routes.AuthRequired))
 			parent.Include("/second", child)
 			got := parent.Routes()

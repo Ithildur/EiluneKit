@@ -82,7 +82,7 @@ func TestGenerateRejectsInvalidPaths(t *testing.T) {
 
 func TestGenerateOpenAPI31Contract(t *testing.T) {
 	type request struct {
-		ID     int64               `path:"widgetID"`
+		ID     decimalQuantity     `path:"widgetID" min:"9007199254740993" max:"18446744073709551615"`
 		Lookup bool                `query:"widgetID"`
 		Body   updateWidgetRequest `json:",embed"`
 	}
@@ -135,6 +135,8 @@ func TestGenerateOpenAPI31Contract(t *testing.T) {
 				Schema struct {
 					Type    string `json:"type"`
 					Pattern string `json:"pattern"`
+					Minimum uint64 `json:"minimum"`
+					Maximum uint64 `json:"maximum"`
 				} `json:"schema"`
 			} `json:"parameters"`
 			RequestBody struct {
@@ -168,6 +170,9 @@ func TestGenerateOpenAPI31Contract(t *testing.T) {
 	}
 	if got := operation.Parameters[0].Schema.Type; got != "integer" {
 		t.Fatalf("expected integer path parameter, got %q", got)
+	}
+	if s := operation.Parameters[0].Schema; s.Minimum != 9007199254740993 || s.Maximum != 18446744073709551615 {
+		t.Fatalf("lost integer precision in bounds: %d..%d", s.Minimum, s.Maximum)
 	}
 	if got := operation.Parameters[0].Schema.Pattern; got != "" {
 		t.Fatalf("path parameter inherited chi pattern %q", got)

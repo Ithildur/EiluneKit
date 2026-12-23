@@ -21,12 +21,13 @@ import (
 	"github.com/Ithildur/EiluneKit/http/routes"
 	"github.com/Ithildur/EiluneKit/tools/openapi"
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/invopop/jsonschema"
 )
 
 type updateRequest struct {
-	ID     int64  `path:"id"`
+	ID     int64  `path:"id" min:"1"`
 	Tenant string `path:"tenant"`
-	Page   uint8  `query:"page" default:"3"`
+	Page   uint8  `query:"page" max:"100" default:"3"`
 	Trace  string `header:"X-Trace,required"`
 	Name   string `json:"name"`
 }
@@ -38,22 +39,20 @@ type updateResponse struct {
 
 func TestTypedRequest(t *testing.T) {
 	type key struct{}
-	var calls int
-	var got updateRequest
+	var got *updateRequest
 	update := func(ctx context.Context, req updateRequest) (updateResponse, error) {
-		calls++
 		if ctx.Value(key{}) != "ready" {
 			t.Fatal("missing middleware context")
 		}
-		got = req
-		if req.Name == "fail" {
-			return updateResponse{}, errors.New("private details")
+		if got != nil {
+			t.Fatal("handler called twice")
 		}
+		got = &req
 		return updateResponse{ID: req.ID, Name: req.Name}, nil
 	}
 	child := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired))
-	child.Put("/items/{id:[0-9]+}", "Update item", update, routes.OperationID("updateItem"), routes.Use(middleware.LimitBody(128)))
-	parent := routes.NewBlueprintLegacy(routes.DefaultMiddleware(func(next http.Handler) http.Handler {
+	child.Put("/items/{id:[0-9]+}", "Update item", update)
+	parent := routes.NewBlueprint(routes.DefaultMiddleware(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("X-Trace") == "deny" {
 				next.ServeHTTP(w, r)
@@ -65,10 +64,7 @@ func TestTypedRequest(t *testing.T) {
 		})
 	}))
 	parent.Include("/tenants/{tenant}", child)
-	h, err := routes.NewHandler(parent.Routes(), routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := mustHandler(t, parent.Routes())
 	const target = "/tenants/acme/items/42"
 	for _, tc := range []struct {
 		name, query, body, contentType, trace string
@@ -77,22 +73,18 @@ func TestTypedRequest(t *testing.T) {
 	}{
 		{"defaults", "", `{"name":"ok","ID":9,"Page":8,"Tenant":"client"}`, "application/json", "req", 200, 3},
 		{"present zero", "?page=0", `{"name":"ok"}`, "application/json; charset=utf-8", "req", 200, 0},
+		{"upper bound", "?page=100", `{"name":"ok"}`, "application/json", "req", 200, 100},
+		{"above maximum", "?page=101", "{}", "application/json", "req", 400, 0},
 		{"overflow", "?page=256", "{}", "application/json", "req", 400, 0},
-		{"repeated", "?page=2&page=4", "{}", "application/json", "req", 400, 0},
-		{"malformed", "?page=%xx", "{}", "application/json", "req", 400, 0},
-		{"missing header", "", "{}", "application/json", "", 400, 0},
 		{"missing body", "", "", "application/json", "req", 400, 0},
 		{"missing body and content type", "", "", "", "req", 400, 0},
 		{"null", "", "null", "application/json", "req", 400, 0},
 		{"duplicate json", "", `{"name":"a","name":"b"}`, "application/json", "req", 400, 0},
 		{"type mismatch", "", `{"name":1}`, "application/json", "req", 400, 0},
-		{"content type", "", "{}", "text/plain", "req", 415, 0},
-		{"limit", "", `{"name":"` + strings.Repeat("x", 128) + `"}`, "application/json", "req", 413, 0},
 		{"auth before binding", "?page=bad", "{", "application/json", "deny", 401, 0},
-		{"handler failure", "", `{"name":"fail"}`, "application/json", "req", 500, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			before := calls
+			got = nil
 			var body io.Reader
 			if tc.body != "" {
 				body = strings.NewReader(tc.body)
@@ -101,25 +93,21 @@ func TestTypedRequest(t *testing.T) {
 			if tc.contentType != "" {
 				r.Header.Set("Content-Type", tc.contentType)
 			}
-			if tc.trace != "" {
-				r.Header.Set("x-trace", tc.trace)
-			}
+			r.Header.Set("x-trace", tc.trace)
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			if w.Code != tc.status || strings.Contains(w.Body.String(), "private details") {
+			if w.Code != tc.status {
 				t.Fatalf("%d %s", w.Code, w.Body)
 			}
-			if tc.status == 200 {
-				want := updateRequest{ID: 42, Tenant: "override", Page: tc.page, Trace: "req", Name: "ok"}
-				if got != want || w.Body.String() != `{"id":42,"name":"ok"}` {
-					t.Fatalf("%+v %s", got, w.Body)
+			if tc.status != 200 {
+				if got != nil {
+					t.Fatalf("handler ran after rejection: %+v", got)
 				}
+				return
 			}
-			if tc.status == 200 || tc.status == 500 {
-				before++
-			}
-			if calls != before {
-				t.Fatalf("handler calls=%d want %d", calls, before)
+			want := updateRequest{ID: 42, Tenant: "override", Page: tc.page, Trace: "req", Name: "ok"}
+			if got == nil || *got != want || w.Body.String() != `{"id":42,"name":"ok"}` {
+				t.Fatalf("%+v %s", got, w.Body)
 			}
 		})
 	}
@@ -132,15 +120,18 @@ func TestBindingErrorMapping(t *testing.T) {
 		return struct{}{}, nil
 	})
 	custom := child.RoutesAt("/custom")
-	routes.MapBindingError(func(_ *http.Request, f routes.BindingFailure) error {
-		if f.Kind == routes.InvalidJSON && f.Source == routes.BindingJSON && errors.Is(f.Err, decoder.ErrInvalidJSON) {
+	routes.MapBindingError(func(_ *http.Request, f routes.BindingError) error {
+		if f.Kind == routes.InvalidParameter && f.Source == routes.SourcePath && f.Name == "id" && errors.Is(f, strconv.ErrRange) {
+			return routes.Error(422, "invalid_id", "check the ID")
+		}
+		if f.Kind == routes.InvalidJSON && f.Source == routes.SourceBody && errors.Is(f, decoder.ErrInvalidJSON) {
 			return routes.Error(422, "bad_body", "check the body")
 		}
 		return nil
 	})(&custom[0])
 
-	api := routes.NewBlueprint(routes.DefaultBindingErrorMapper(func(_ *http.Request, f routes.BindingFailure) error {
-		if f.Source == routes.ParameterPath && !errors.Is(f.Err, strconv.ErrSyntax) {
+	api := routes.NewBlueprint(routes.DefaultBindingErrorMapper(func(_ *http.Request, f routes.BindingError) error {
+		if f.Source == routes.SourcePath && !errors.Is(f, strconv.ErrSyntax) {
 			t.Errorf("lost conversion error: %v", f.Err)
 		}
 		if f.Kind == routes.InvalidQuery {
@@ -150,32 +141,35 @@ func TestBindingErrorMapping(t *testing.T) {
 	}))
 	api.Include("/api", child)
 	api.Add(custom...)
-	h, err := routes.NewHandler(append(api.Routes(), child.Routes()...), routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := mustHandler(t, append(api.Routes(), child.Routes()...))
 	for _, tc := range []struct {
 		path, trace, media, body string
 		status                   int
 		want                     string
+		wantRead                 bool
 	}{
-		{"/api/t/bad", "", "text/plain", "{", 422, `{"code":"invalid_parameter","message":"path.id"}`},
-		{"/api/t/bad?page=%xx", "", "", "", 400, `{"code":"invalid_query","message":"invalid query string"}`},
-		{"/api/t/1?page=1&page=2", "", "", "", 422, `{"code":"repeated_parameter","message":"query.page"}`},
-		{"/api/t/1", "", "", "", 422, `{"code":"missing_parameter","message":"header.X-Trace"}`},
-		{"/t/bad", "", "", "", 400, `{"code":"invalid_parameter","message":"invalid path parameter: id"}`},
-		{"/custom/t/bad", "", "", "", 400, `{"code":"invalid_parameter","message":"invalid path parameter: id"}`},
-		{"/custom/t/1", "req", "application/json", "{", 422, `{"code":"bad_body","message":"check the body"}`},
-		{"/custom/t/1", "req", "text/plain", `{"name":"x"}`, 415, `{"code":"unsupported_media_type","message":"content-type must be application/json"}`},
-		{"/custom/t/1", "req", "application/json", `{"name":"x"}`, 413, `{"code":"body_too_large","message":"request body too large"}`},
+		{"/api/t/bad", "", "text/plain", "{", 422, `{"code":"invalid_parameter","message":"path.id"}`, false},
+		{"/api/t/bad?page=%xx", "", "", "", 400, `{"code":"invalid_query","message":"invalid query string"}`, false},
+		{"/api/t/1?page=1&page=2", "", "", "", 422, `{"code":"repeated_parameter","message":"query.page"}`, false},
+		{"/api/t/1", "", "", "", 422, `{"code":"missing_parameter","message":"header.X-Trace"}`, false},
+		{"/t/bad", "", "", "", 400, `{"code":"invalid_parameter","message":"invalid path parameter: id"}`, false},
+		{"/custom/t/bad", "", "", "", 400, `{"code":"invalid_parameter","message":"invalid path parameter: id"}`, false},
+		{"/custom/t/0", "req", "application/json", "{", 422, `{"code":"invalid_id","message":"check the ID"}`, false},
+		{"/custom/t/1", "req", "application/json", "{", 422, `{"code":"bad_body","message":"check the body"}`, true},
+		{"/custom/t/1", "req", "text/plain", `{"name":"x"}`, 415, `{"code":"unsupported_media_type","message":"content-type must be application/json"}`, false},
+		{"/custom/t/1", "req", "application/json", `{"name":"x"}`, 413, `{"code":"body_too_large","message":"request body too large"}`, true},
 	} {
-		r := httptest.NewRequest("PUT", tc.path, strings.NewReader(tc.body))
+		body := strings.NewReader(tc.body)
+		r := httptest.NewRequest("PUT", tc.path, body)
 		r.Header.Set("Content-Type", tc.media)
 		if tc.trace != "" {
 			r.Header.Set("X-Trace", tc.trace)
 		}
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
+		if read := body.Len() < len(tc.body); read != tc.wantRead {
+			t.Errorf("%s: body read = %t, want %t", tc.path, read, tc.wantRead)
+		}
 		if w.Code != tc.status || w.Body.String() != tc.want {
 			t.Errorf("%s: got %d %s, want %d %s", tc.path, w.Code, w.Body, tc.status, tc.want)
 		}
@@ -191,14 +185,12 @@ func TestTypedHandlerErrors(t *testing.T) {
 		{routes.Error(http.StatusBadRequest, "invalid_id", "invalid ID"), 400, `{"code":"invalid_id","message":"invalid ID"}`},
 		{fmt.Errorf("private details: %w", routes.Error(http.StatusNotFound, "not_found", "item not found")), 404, `{"code":"not_found","message":"item not found"}`},
 		{routes.Error(http.StatusServiceUnavailable, "busy", "try later"), 503, `{"code":"busy","message":"try later"}`},
+		{errors.New("private details"), 500, `{"code":"internal_error","message":"internal server error"}`},
 		{routes.Error(http.StatusOK, "bad_status", "private details"), 500, `{"code":"internal_error","message":"internal server error"}`},
 	} {
 		api := routes.NewBlueprint()
 		api.Get("/", "", func(context.Context, struct{}) (string, error) { return "ignored", tc.err })
-		h, err := routes.NewHandler(api.Routes(), routes.HandlerOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
+		h := mustHandler(t, api.Routes())
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
 		if w.Code != tc.status || w.Body.String() != tc.body {
@@ -207,7 +199,7 @@ func TestTypedHandlerErrors(t *testing.T) {
 	}
 }
 
-func TestTypedAndLegacyRoutes(t *testing.T) {
+func TestTypedInputs(t *testing.T) {
 	type hostRequest struct {
 		Host string `header:"host,required"`
 	}
@@ -222,11 +214,7 @@ func TestTypedAndLegacyRoutes(t *testing.T) {
 		Base  `json:",embed"`
 		Extra map[string]string `json:",embed"`
 	}
-	legacy := routes.NewBlueprintLegacy()
-	legacy.Get("/{value}", "", func(w http.ResponseWriter, r *http.Request, value string) { _, _ = w.Write([]byte(value)) })
 	api := routes.NewBlueprint()
-	api.Include("/raw", legacy)
-	api.Get("/health", "", func(context.Context, struct{}) (string, error) { return "ok", nil })
 	api.Get("/metadata", "", func(context.Context, struct{}) (decodeOnly, error) {
 		return decodeOnly{Name: "kit"}, nil
 	})
@@ -234,16 +222,11 @@ func TestTypedAndLegacyRoutes(t *testing.T) {
 	api.Get("/host", "", func(_ context.Context, req hostRequest) (string, error) { return req.Host, nil })
 	api.Get("/items/{key}", "", func(ctx context.Context, q lookup) (bool, error) { return q.Key != uuid.Nil() && q.Active, nil })
 	api.Post("/items", "", func(_ context.Context, q updateResponse) (updateResponse, error) { return q, nil })
-	h, err := routes.NewHandler(api.Routes(), routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := mustHandler(t, api.Routes())
 	for _, tc := range []struct {
 		method, path, body, want string
 		status                   int
 	}{
-		{"GET", "/raw/a%2Fb", "", "a%2Fb", 200},
-		{"GET", "/health", "", `"ok"`, 200},
 		{"GET", "/metadata", "", `{"Extra":"kit"}`, 200},
 		{"POST", "/metadata", `{"color":"red"}`, `{"color":"red"}`, 200},
 		{"GET", "https://tenant.example/host", "", `"tenant.example"`, 200},
@@ -295,10 +278,7 @@ func TestTypedHead(t *testing.T) {
 	if missing := responses.Status(404).Value; *missing.Description != "Item not found" || missing.Headers["X-Trace"] == nil {
 		t.Fatal("HEAD lost the error description or headers")
 	}
-	h, err := routes.NewHandler(list, routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := mustHandler(t, list)
 	server := httptest.NewServer(h)
 	defer server.Close()
 	res, err := server.Client().Head(server.URL + "/items")
@@ -321,135 +301,148 @@ func TestTypedHead(t *testing.T) {
 	}
 }
 
-func TestTypedHeadSharedResponses(t *testing.T) {
+func TestEditedResponseContracts(t *testing.T) {
 	shared := map[string]routes.Response{
 		"200": {Description: "Item", Content: routes.Content{"application/json": routes.SchemaOf[string]("")}},
 	}
 	responses := func(r *routes.Route) { r.Responses = shared }
 	item := func(context.Context, struct{}) (string, error) { return "kit", nil }
 	api := routes.NewBlueprint()
-	api.Handle(http.MethodHead, "/item", "", item, responses, routes.Status(299), routes.OperationID("headItem"))
+	api.Handle(http.MethodHead, "/item", "", item, responses, routes.SuccessStatus(299), routes.OperationID("headItem"))
 	api.Get("/item", "", item, responses, routes.OperationID("getItem"))
 
-	path := generateTypedOpenAPI(t, api.Routes()).Paths.Value("/item")
+	list := api.Routes()
+	routes.JSONResponse(404, "Missing", routes.SchemaOf[string](""))(&list[0])
+	path := generateTypedOpenAPI(t, list).Paths.Value("/item")
+	if len(path.Head.Responses.Status(404).Value.Content) != 0 {
+		t.Fatal("HEAD gained a body after adding a response to a route copy")
+	}
 	if head := path.Head.Responses.Status(299); head == nil || *head.Value.Description != "Success" || len(head.Value.Content) != 0 {
 		t.Fatal("HEAD 299 must document success without a body")
 	}
 	if len(shared) != 1 || path.Get.Responses.Status(200).Value.Content["application/json"] == nil {
 		t.Fatal("HEAD modified the shared GET responses")
 	}
+	routes.EmptyResponse(200, "Empty")(&list[1])
+	if _, err := routes.NewHandler(list, routes.HandlerOptions{}); err == nil {
+		t.Fatal("mounted an empty default response for a string result")
+	}
+	if _, err := openapi.Generate(list, openapi.Options{Title: "API", Version: "1"}); err == nil {
+		t.Fatal("documented an empty default response for a string result")
+	}
 }
 
-func TestTypedResponseStatus(t *testing.T) {
+func TestSuccessStatus(t *testing.T) {
 	api := routes.NewBlueprint()
 	create := func(context.Context, struct{}) (updateResponse, error) {
 		return updateResponse{ID: 42, Name: "kit"}, nil
 	}
-	type target struct {
-		ID int `path:"id"`
-	}
-	remove := func(_ context.Context, req target) (struct{}, error) {
-		if req.ID != 42 {
-			return struct{}{}, routes.Error(http.StatusNotFound, "not_found", "item not found")
-		}
-		return struct{}{}, nil
-	}
-	archive := func(_ context.Context, req target) (struct{}, error) {
-		if req.ID != 42 {
-			return struct{}{}, routes.Error(http.StatusConflict, "conflict", "already archived")
-		}
-		return struct{}{}, nil
-	}
-	ping := func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil }
 	clone := func(r *routes.Route) { *r = r.Clone() }
-	api.Post("/items", "", create, clone, routes.Status(http.StatusCreated), routes.OperationID("create"))
+	api.Post("/items", "", create, clone, routes.SuccessStatus(201), routes.OperationID("create"))
 	copied := api.Routes()[0]
 	copied.Path, copied.OperationID = "/copy", "copy"
-	routes.Status(http.StatusAccepted)(&copied)
+	routes.SuccessStatus(202)(&copied)
 	api.Add(copied)
-	api.Put("/items/{id}", "", func(ctx context.Context, req target) (updateResponse, error) {
+	api.Post("/queue", "", create, routes.OperationID("queue"),
+		routes.JSONResponse(202, "Queued", routes.SchemaOf[updateResponse]("")),
+		routes.EmptyResponse(204, "No updates"), routes.SuccessStatus(202))
+	api.Post("/ping", "", noContent, routes.SuccessStatus(200), clone, routes.OperationID("ping"))
+
+	list := api.Routes()
+	h := mustHandler(t, list)
+	doc := generateTypedOpenAPI(t, list)
+	for _, tc := range []struct {
+		path   string
+		status int
+		body   string
+	}{
+		{"/items", 201, `{"id":42,"name":"kit"}`},
+		{"/copy", 202, `{"id":42,"name":"kit"}`},
+		{"/queue", 202, `{"id":42,"name":"kit"}`},
+		{"/ping", 200, "{}"},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", tc.path, nil))
+		if w.Code != tc.status || w.Body.String() != tc.body {
+			t.Errorf("%s: %d %s", tc.path, w.Code, w.Body)
+		}
+		responses := doc.Paths.Value(tc.path).Post.Responses
+		success := responses.Status(tc.status)
+		if success == nil || tc.status != 200 && responses.Status(200) != nil {
+			t.Fatalf("%s: expected success status %d", tc.path, tc.status)
+		}
+		content := success.Value.Content["application/json"]
+		if content == nil || tc.path != "/ping" && content.Schema.Value.Properties["id"] == nil {
+			t.Errorf("%s: missing result schema", tc.path)
+		}
+	}
+	if doc.Paths.Value("/copy").Post.Responses.Status(201) != nil || doc.Paths.Value("/ping").Post.Responses.Status(204) != nil {
+		t.Fatal("replaced success status still present")
+	}
+	queued := doc.Paths.Value("/queue").Post.Responses
+	if *queued.Status(202).Value.Description != "Queued" || len(queued.Status(204).Value.Content) != 0 {
+		t.Fatal("inference changed explicit responses")
+	}
+}
+
+func TestDynamicStatus(t *testing.T) {
+	type target struct {
+		ID int64 `path:"id"`
+	}
+	api := routes.NewBlueprint()
+	api.Put("/{id}", "", func(ctx context.Context, req target) (updateResponse, error) {
 		switch req.ID {
 		case 7:
-			routes.HTTP(ctx).SetStatus(http.StatusConflict)
+			routes.HTTP(ctx).SetStatus(409)
 		case 8:
-			routes.HTTP(ctx).SetStatus(http.StatusNoContent)
+			routes.HTTP(ctx).SetStatus(204)
 		}
-		return updateResponse{ID: int64(req.ID), Name: "kit"}, nil
+		return updateResponse{ID: req.ID, Name: "kit"}, nil
 	}, routes.OperationID("update"),
 		routes.JSONResponse(409, "Current item", routes.SchemaOf[updateResponse]("")),
 		routes.EmptyResponse(204, "No changes"))
-	api.Delete("/items/{id}", "", remove, routes.Status(http.StatusNoContent), routes.OperationID("remove"))
-	api.Post("/archive/{id}", "", archive, routes.OperationID("archive"))
-	api.Post("/ping", "", ping, routes.OperationID("ping"))
-	api.Post("/ping-json", "", ping, routes.Status(http.StatusOK), clone, routes.OperationID("pingJSON"))
-	api.Post("/queue", "", create, routes.OperationID("queue"),
-		routes.JSONResponse(http.StatusAccepted, "Queued", routes.SchemaOf[updateResponse]("")),
-		routes.EmptyResponse(http.StatusNoContent, "No updates"),
-		routes.Status(http.StatusAccepted),
-	)
+	api.Delete("/{id}", "", func(ctx context.Context, req target) (struct{}, error) {
+		h := routes.HTTP(ctx)
+		h.SetCookie(&http.Cookie{Name: "session", MaxAge: -1})
+		switch req.ID {
+		case 7:
+			return struct{}{}, routes.Error(404, "not_found", "item not found")
+		case 8:
+			h.SetStatus(200)
+		}
+		return struct{}{}, nil
+	}, routes.OperationID("remove"))
+
 	list := api.Routes()
-	h, err := routes.NewHandler(list, routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := mustHandler(t, list)
 	for _, tc := range []struct {
 		method, path string
 		status       int
-		body         string
+		body, cookie string
 	}{
-		{"POST", "/items", 201, `{"id":42,"name":"kit"}`},
-		{"POST", "/copy", 202, `{"id":42,"name":"kit"}`},
-		{"POST", "/queue", 202, `{"id":42,"name":"kit"}`},
-		{"PUT", "/items/42", 200, `{"id":42,"name":"kit"}`},
-		{"PUT", "/items/7", 409, `{"id":7,"name":"kit"}`},
-		{"PUT", "/items/8", 204, ""},
-		{"DELETE", "/items/42", 204, ""},
-		{"DELETE", "/items/7", 404, `{"code":"not_found","message":"item not found"}`},
-		{"POST", "/archive/42", 204, ""},
-		{"POST", "/archive/7", 409, `{"code":"conflict","message":"already archived"}`},
-		{"POST", "/ping", 204, ""},
-		{"POST", "/ping-json", 200, "{}"},
+		{"PUT", "/42", 200, `{"id":42,"name":"kit"}`, ""},
+		{"PUT", "/7", 409, `{"id":7,"name":"kit"}`, ""},
+		{"PUT", "/8", 204, "", ""},
+		{"DELETE", "/42", 204, "", "session=; Max-Age=0"},
+		{"DELETE", "/7", 404, `{"code":"not_found","message":"item not found"}`, ""},
+		{"DELETE", "/8", 200, "{}", "session=; Max-Age=0"},
 	} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
-		if w.Code != tc.status || w.Body.String() != tc.body {
-			t.Errorf("%s %s: got %d %q, want %d %q", tc.method, tc.path, w.Code, w.Body, tc.status, tc.body)
+		if w.Code != tc.status || w.Body.String() != tc.body || w.Header().Get("Set-Cookie") != tc.cookie {
+			t.Errorf("%s %s: %d %q %v", tc.method, tc.path, w.Code, w.Body, w.Header())
 		}
 		if tc.status == 204 && w.Header().Get("Content-Type") != "" {
 			t.Errorf("unexpected content type for 204: %s", w.Header().Get("Content-Type"))
 		}
 	}
-
-	doc := generateTypedOpenAPI(t, list)
-	created := doc.Paths.Value("/items").Post.Responses
-	updated := doc.Paths.Value("/items/{id}").Put.Responses
+	path := generateTypedOpenAPI(t, list).Paths.Value("/{id}")
+	updated, deleted := path.Put.Responses, path.Delete.Responses
 	if len(updated.Status(204).Value.Content) != 0 || updated.Status(409).Value.Content["application/json"].Schema.Value.Properties["id"] == nil {
 		t.Fatal("expected an empty 204 and the current item for 409")
 	}
-	if responses := doc.Paths.Value("/copy").Post.Responses; responses.Status(201) != nil || responses.Status(202) == nil {
-		t.Fatal("copied route must document 202 instead of the inferred 201")
-	}
-	deleted := doc.Paths.Value("/items/{id}").Delete.Responses
-	archived := doc.Paths.Value("/archive/{id}").Post.Responses
-	queued := doc.Paths.Value("/queue").Post.Responses
-	if len(queued.Status(204).Value.Content) != 0 {
-		t.Fatal("additional 204 response must stay empty")
-	}
-	if created.Status(200) != nil || queued.Status(200) != nil {
-		t.Fatal("unexpected default 200 response")
-	}
-	for _, responses := range []*openapi3.Responses{deleted, archived, doc.Paths.Value("/ping").Post.Responses} {
-		if responses.Status(200) != nil || responses.Status(204) == nil || len(responses.Status(204).Value.Content) != 0 {
-			t.Fatal("expected an empty 204 response without a 200 response")
-		}
-	}
-	pingJSON := doc.Paths.Value("/ping-json").Post.Responses
-	if pingJSON.Status(204) != nil || pingJSON.Status(200).Value.Content["application/json"] == nil {
-		t.Fatal("explicit 200 should declare a JSON response")
-	}
-	if created.Status(201).Value.Content["application/json"].Schema.Value.Properties["id"] == nil ||
-		*queued.Status(202).Value.Description != "Queued" {
-		t.Fatal("success responses do not match the endpoint contracts")
+	if deleted.Status(200) != nil || deleted.Status(204) == nil || len(deleted.Status(204).Value.Content) != 0 {
+		t.Fatal("only the default 204 should be inferred")
 	}
 }
 
@@ -469,19 +462,16 @@ func (*decodeOnly) UnmarshalJSON([]byte) error { panic("unexpected decoder call"
 
 func rejectRequest[T any](t *testing.T) {
 	t.Helper()
-	mustPanic(t, func() {
-		routes.NewBlueprint().Post("/", "", func(context.Context, T) (int, error) { return 0, nil })
-	})
+	defer func() {
+		if msg, ok := recover().(string); !ok || !strings.HasPrefix(msg, "routes: POST /:") {
+			t.Fatalf("expected a registration error for %T, got %q", *new(T), msg)
+		}
+	}()
+	routes.NewBlueprint().Post("/", "", func(context.Context, T) (int, error) { return 0, nil })
 }
 
 func TestTypedDeclarations(t *testing.T) {
 	api := routes.NewBlueprint()
-	type conflict struct {
-		ID int `path:"id" query:"id"`
-	}
-	type invalid struct {
-		Page uint8 `query:"page" default:"-1"`
-	}
 	type duplicate struct {
 		Name  string `json:",omitempty"`
 		Alias string `json:"Name"`
@@ -493,21 +483,31 @@ func TestTypedDeclarations(t *testing.T) {
 		metadata
 		Name string `json:"name"`
 	}
-	type reserved struct {
-		Token string `header:"authorization"`
-	}
-	type private struct {
-		owner string `header:"X-Owner,required"`
-	}
-	type badHeader struct {
-		Trace string `header:"X Trace,required"`
-	}
 	type timeout struct {
 		Timeout time.Duration `json:"timeout"`
 	}
 	rejectRequest[int](t)
-	rejectRequest[conflict](t)
-	rejectRequest[invalid](t)
+	rejectRequest[struct {
+		ID int `path:"id" query:"id"`
+	}](t)
+	rejectRequest[struct {
+		Page uint8 `query:"page" default:"-1"`
+	}](t)
+	rejectRequest[struct {
+		Page uint8 `query:"page" min:"1" default:"0"`
+	}](t)
+	rejectRequest[struct {
+		Scale float64 `header:"Scale" min:"0.5" max:"0"`
+	}](t)
+	rejectRequest[struct {
+		Size int8 `header:"Size" min:"128"`
+	}](t)
+	rejectRequest[struct {
+		Name string `query:"name" min:"1"`
+	}](t)
+	rejectRequest[struct {
+		ID int `json:"id" min:"1"`
+	}](t)
 	rejectRequest[duplicate](t)
 	rejectRequest[struct {
 		Items []duplicate `json:"items"`
@@ -517,11 +517,15 @@ func TestTypedDeclarations(t *testing.T) {
 	})
 	rejectRequest[embedded](t)
 	rejectRequest[customRequest](t)
-	rejectRequest[reserved](t)
-	mustPanic(t, func() {
-		api.Get("/", "", func(_ context.Context, req private) (string, error) { return req.owner, nil })
-	})
-	rejectRequest[badHeader](t)
+	rejectRequest[struct {
+		Token string `header:"authorization"`
+	}](t)
+	rejectRequest[struct {
+		Trace string `header:"X Trace,required"`
+	}](t)
+	rejectRequest[struct {
+		owner string `header:"X-Owner,required"`
+	}](t)
 	rejectRequest[timeout](t)
 	rejectRequest[struct {
 		Extra map[string]time.Duration `json:",embed"`
@@ -534,8 +538,8 @@ func TestTypedDeclarations(t *testing.T) {
 	mustPanic(t, func() { api.Delete("/", "", empty) })
 	for _, status := range []int{103, 204, 205, 304} {
 		mustPanic(t, func() {
-			api.Get("/", "", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil },
-				routes.Status(201), routes.JSONResponse(status, "Invalid body", routes.SchemaOf[string]("")))
+			api.Get("/", "", noContent,
+				routes.SuccessStatus(201), routes.JSONResponse(status, "Invalid body", routes.SchemaOf[string]("")))
 		})
 	}
 	mustPanic(t, func() {
@@ -544,14 +548,15 @@ func TestTypedDeclarations(t *testing.T) {
 	})
 	for _, status := range []int{199, 204, 205, 300} {
 		mustPanic(t, func() {
-			api.Post("/", "", func(context.Context, struct{}) (int, error) { return 1, nil }, routes.Status(status))
+			api.Post("/", "", func(context.Context, struct{}) (int, error) { return 1, nil }, routes.SuccessStatus(status))
 		})
 	}
-	mustPanic(t, func() {
-		routes.NewBlueprintLegacy().Get("/", "", func(http.ResponseWriter, *http.Request) {}, routes.Status(201))
-	})
+	mustPanic(t, func() { routes.SuccessStatus(201)(&routes.Route{Handler: http.NotFoundHandler()}) })
 	api.Patch("/items/{id}", "", func(context.Context, updateRequest) (int, error) { return 0, nil })
-	for _, prefix := range []string{"", "/{id}", "/{wrong}", "/{extra}/{tenant}"} {
+	if _, err := routes.NewHandler(api.RoutesAt("/{extra}/{tenant}"), routes.HandlerOptions{}); err != nil {
+		t.Fatalf("unbound prefix: %v", err)
+	}
+	for _, prefix := range []string{"", "/{id}", "/{wrong}"} {
 		if _, err := routes.NewHandler(api.RoutesAt(prefix), routes.HandlerOptions{}); err == nil {
 			t.Fatalf("accepted %q", prefix)
 		}
@@ -594,10 +599,7 @@ func TestTypedEmbeddedFields(t *testing.T) {
 		return result{Duration: 250, Text: "item", NoteText: "public"}, nil
 	}, routes.OperationID("item"))
 	list := api.Routes()
-	h, err := routes.NewHandler(list, routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := mustHandler(t, list)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 	var body map[string]any
@@ -625,10 +627,7 @@ func TestTypedPointerResponses(t *testing.T) {
 	api.Get("/lookup", "", func(context.Context, struct{}) (*user, error) { return nil, nil }, routes.OperationID("lookup"))
 	list := api.Routes()
 	doc := generateTypedOpenAPI(t, list)
-	h, err := routes.NewHandler(list, routes.HandlerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := mustHandler(t, list)
 	for _, path := range []string{"/user", "/lookup"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
@@ -649,12 +648,17 @@ func TestTypedPointerResponses(t *testing.T) {
 	}
 }
 
+type pageOffset int64
+
+func (pageOffset) JSONSchemaExtend(s *jsonschema.Schema) { s.Minimum = "1" }
+
 func TestTypedOpenAPI(t *testing.T) {
 	api := routes.NewBlueprint()
 	api.Put("/items/{id}", "", func(context.Context, updateRequest) (updateResponse, error) { return updateResponse{}, nil }, routes.OperationID("update"))
 	type lookup struct {
-		Tenant string    `path:"tenant"`
-		Key    uuid.UUID `path:"key"`
+		Tenant string     `path:"tenant"`
+		Key    uuid.UUID  `path:"key"`
+		Offset pageOffset `query:"offset" max:"0"`
 	}
 	api.Get("/lookup/{key}", "", func(context.Context, lookup) (bool, error) { return true, nil },
 		routes.OperationID("lookup"),
@@ -686,6 +690,13 @@ func TestTypedOpenAPI(t *testing.T) {
 		}
 	}
 	get := doc.Paths.Value(list[1].Path).Get
+	id, offset := p[0].Value.Schema.Value, get.Parameters[2].Value.Schema.Value
+	if id.Min == nil || *id.Min != 1 || id.Max != nil {
+		t.Fatal("id must have only a minimum of 1")
+	}
+	if offset.Max == nil || *offset.Max != 0 || offset.VisitJSON(-1.0) != nil {
+		t.Fatal("offset must accept negative values despite its JSON minimum")
+	}
 	if get.Responses.Value("4XX") == nil || *get.Responses.Status(404).Value.Description != "Item not found" {
 		t.Fatalf("unexpected explicit or range response: %v", get.Responses)
 	}

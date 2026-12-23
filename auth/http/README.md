@@ -50,6 +50,10 @@ if err := authHandler.Register(r); err != nil {
 
 ## Client session flow
 
+Password login uses typed JSON binding. A missing, null or malformed body returns `400 invalid_json`.
+
+If the request is canceled and the authentication callback returns or wraps `context.Canceled`, no response is written. With a live request, a canceled child context still produces `500 auth_error` in the authenticator or `500 auth_event_error` in the login hook. A failed login hook still triggers an attempt to revoke the issued session.
+
 These examples use the default paths and cookie names with placeholder tokens. Static password authentication allows you to omit `username`. Use `session` for browser session cookies or `persistent` to keep cookies until the refresh token expires.
 
 ```http
@@ -89,22 +93,9 @@ Successful logout returns `204`, revokes the session and clears both cookies. Di
 
 ### Outer route prefixes
 
-The default `BasePath` and refresh cookie path are both `/auth`. Mounting under `/api` moves the public refresh endpoint to `/api/auth/refresh`. The default cookie path no longer matches, so refresh returns `401`. Set the browser-visible path explicitly.
+The refresh cookie defaults to the matched authentication prefix, including outer mounts and dynamic values. For example, mount `BasePath: new("/tenants/{tenant}/auth")` under `/api`. A login at `/api/tenants/acme/auth/login` sets the refresh cookie path to `/api/tenants/acme/auth`. Login, refresh, logout and session revocation use the same rule.
 
-```go
-authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
-	LoginAuthenticator: login,
-	RefreshCookiePath:  "/api/auth",
-})
-if err != nil {
-	return err
-}
-if err := routes.Mount(r, "/api", authHandler.Routes()); err != nil {
-	return err
-}
-```
-
-Alternatively, set `BasePath: new("/api/auth")` and call `authHandler.Register(r)` directly. The refresh cookie path then defaults to `/api/auth` without an outer prefix.
+Set `RefreshCookiePath` explicitly when a proxy strips a browser-visible prefix. For example, use `RefreshCookiePath: "/api/auth"` if the browser visits `/api/auth/refresh` and the application receives `/auth/refresh`. The CSRF cookie path is configured separately and defaults to `/`.
 
 ## Static Credential
 
@@ -205,18 +196,18 @@ if err != nil {
 
 - `LoginAuthenticator`: required credential verification entrypoint
 - `BasePath`: `*string` route prefix; `nil` defaults to `"/auth"`, `new("")` selects the root, and `new("/api/auth")` selects `/api/auth`. Non-empty prefixes require a single leading slash; trailing slashes and surrounding whitespace are rejected.
-- `RefreshCookiePath` is the browser-visible absolute path of the refresh cookie. It defaults to `BasePath` or `/` for an empty prefix. See [outer route prefixes](#outer-route-prefixes).
+- `RefreshCookiePath` is the browser-visible absolute path of the refresh cookie. It defaults to the matched authentication prefix or `/` at the root. See [outer route prefixes](#outer-route-prefixes).
 - `CSRFCookiePath`: CSRF cookie path; default `/`
 - `RefreshCookieName`, `CSRFCookieName` and `CSRFHeaderName` default to `refresh`, `csrf` and `X-CSRF-Token`, respectively.
 - `CookieSameSite`: optional auth cookie `SameSite` override; zero keeps automatic TLS/proxy-derived behavior
 - `TrustedProxies`: forwarded-header trust boundary for rate limiting and secure-cookie detection
 - `ClientIPHeaders`: accepted client IP headers in priority order for login lockout and rate limiting. Nil uses `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `True-Client-IP`, then `CF-Connecting-IP`; `[]string{}` disables them. A non-empty list replaces the defaults, for example `[]string{"X-Forwarded-For"}`. `RateLimit.ClientIPHeaders` overrides this setting when non-nil. Cookie scheme detection is separate.
 - `MaxBodyBytes`: request body size limit for auth endpoints
-- `RateLimit`: login rate-limit settings
+- `RateLimit` controls separate password and passkey limits. Both operations declare an explicit 429 in OpenAPI only when the built-in limiter is enabled. `RateLimitOptions.WithClientIPDefaults` returns a copy with missing IP settings filled in.
 - `LoginLockout`: optional failed-login lockout. On credential failure it records the lockout key and rejects it once the threshold is reached. Successful login clears the key. Credential, lockout, and capacity rejections all return `401 unauthorized` with `invalid credentials`; independent request rate limits return 429.
 - `LoginLockoutKeyFunc`: optional key function for `LoginLockout`; the default key uses the exact client IP. When `LoginLockout` is set, the key must be non-empty. Include username only when `LoginAuthenticator` treats username as meaningful.
 - `Events`: auth lifecycle hooks. `Events.Login` runs after credentials are accepted and tokens are issued, but before cookies and response body are written; returning an error attempts to revoke the new refresh session and fails the login request. Hooks may be called concurrently.
-- `Logger`: optional `*slog.Logger` for auth lifecycle hook failures and revoke-compensation failures.
+- `Logger` records hook failures and failed revocations. When nil, only failed revocations during cleanup are logged through `slog.Default()`, even if the request was canceled.
 
 Forwarded headers are trusted only when `TrustedProxies` is set. The default rate-limit key uses `RemoteAddr`.
 

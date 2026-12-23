@@ -6,27 +6,17 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/netip"
-	"slices"
+	"strings"
 
-	"github.com/Ithildur/EiluneKit/http/decoder"
+	"github.com/Ithildur/EiluneKit/auth"
+	"github.com/Ithildur/EiluneKit/auth/jwt"
+	"github.com/Ithildur/EiluneKit/auth/store"
+	captchahttp "github.com/Ithildur/EiluneKit/captcha/http"
+	"github.com/Ithildur/EiluneKit/http/middleware"
 	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/http/routes"
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
-
-// RateLimitIP inherits the handler's IP settings and copies explicit overrides.
-// A non-nil empty header list disables forwarded headers.
-// RateLimitIP 继承处理器的 IP 配置，复制显式覆盖的选项。
-// 非 nil 的空请求头列表禁用转发头。
-func RateLimitIP(proxies []netip.Prefix, headers []string, defaultProxies []netip.Prefix, defaultHeaders []string) ([]netip.Prefix, []string) {
-	if len(proxies) != 0 {
-		defaultProxies = slices.Clone(proxies)
-	}
-	if headers != nil {
-		defaultHeaders = slices.Clone(headers)
-	}
-	return defaultProxies, defaultHeaders
-}
 
 // Bearer describes the shared bearer security scheme in OpenAPI.
 // Bearer 描述 OpenAPI 中共用的 Bearer 认证方案。
@@ -34,9 +24,9 @@ func Bearer() routes.SecurityRequirement {
 	return routes.SecurityRequirement{{Name: "BearerAuth", Type: routes.SecurityHTTP, Scheme: "bearer"}}
 }
 
-// Errors declares the error responses of an authentication endpoint.
-// Errors 声明认证端点的错误响应。
-func Errors(statuses ...int) routes.RouteOption {
+// ErrorResponses declares the error responses of an authentication endpoint.
+// ErrorResponses 声明认证端点的错误响应。
+func ErrorResponses(statuses ...int) routes.RouteOption {
 	return func(r *routes.Route) {
 		schema := routes.SchemaOf[response.ErrorResponse]("ErrorResponse")
 		for _, status := range statuses {
@@ -45,46 +35,89 @@ func Errors(statuses ...int) routes.RouteOption {
 	}
 }
 
-// Routes exports endpoints that read matched IDs from chi and declare each error response.
-// Routes 导出从 chi 读取匹配 ID 并逐项声明错误响应的认证端点。
-func Routes(b *routes.Blueprint, prefix string) []routes.Route {
-	list := b.Routes()
-	for i := range list {
-		r := &list[i]
-		// Application prefixes may add parameters outside the endpoint's request model.
-		// 应用前缀可能增加端点请求模型之外的参数。
-		r.Handler = http.HandlerFunc(r.Handler.ServeHTTP)
-		delete(r.Responses, "4XX")
-		delete(r.Responses, "5XX")
-	}
-	return routes.WithPrefix(prefix, list)
-}
-
-// JSON keeps the authentication wire contract: middleware checks the media type,
-// and null decodes to the zero value for the endpoint's own validation.
-// JSON 保持认证请求契约。中间件校验媒体类型，null 解码为零值后由端点校验。
-func JSON[Req, Resp any](fn func(context.Context, Req) (Resp, error)) func(context.Context, struct{}) (Resp, error) {
-	return func(ctx context.Context, _ struct{}) (Resp, error) {
-		r := routes.HTTP(ctx).Request
-		defer r.Body.Close()
-		var req Req
-		if err := Decode(r, &req, decoder.JSONOptions{}); err != nil {
-			var zero Resp
-			return zero, err
+// LoginRateLimit declares 429 only when the limiter is installed.
+// LoginRateLimit 仅在启用限流时声明 429 响应。
+func LoginRateLimit(rate routes.Middleware) routes.RouteOption {
+	return func(r *routes.Route) {
+		if rate != nil {
+			routes.Use(rate)(r)
+			ErrorResponses(429)(r)
 		}
-		return fn(ctx, req)
 	}
 }
 
-// Decode maps JSON decoding failures to the authentication API's public errors.
-// Decode 将 JSON 解码失败映射为认证接口的公开错误。
-func Decode(r *http.Request, dst any, opts decoder.JSONOptions) error {
-	err := decoder.DecodeJSONBodyWithOptions(r, dst, opts)
-	if errors.Is(err, decoder.ErrBodyTooLarge) {
-		return routes.Error(http.StatusRequestEntityTooLarge, "body_too_large", "request body too large")
+// PasswordLogin applies the shared rate limit, body limit and optional CAPTCHA.
+// PasswordLogin 应用两种密码登录共用的限流、请求体上限和可选 CAPTCHA。
+func PasswordLogin(maxBytes int64, rate, captcha routes.Middleware) routes.RouteOption {
+	return func(r *routes.Route) {
+		LoginRateLimit(rate)(r)
+		routes.Use(middleware.LimitBody(maxBytes))(r)
+		ErrorResponses(400, 401, 413, 415, 500, 503)(r)
+		if captcha != nil {
+			// Reject unsupported media types before consuming a CAPTCHA token.
+			// 在消耗 CAPTCHA 令牌前拒绝不支持的媒体类型。
+			routes.Use(middleware.RequireJSONBody, captcha)(r)
+			routes.Parameters(routes.Parameter{
+				Name: captchahttp.TokenHeader, In: routes.ParameterHeader, Required: true,
+				Schema: routes.SchemaOf[string](""),
+			})(r)
+			ErrorResponses(403)(r)
+		}
 	}
-	if err != nil {
-		return routes.Error(http.StatusBadRequest, "invalid_json", "invalid json")
+}
+
+// ParsePersistence parses the persistence field of a password login.
+// ParsePersistence 解析密码登录的 persistence 字段。
+func ParsePersistence(persistence string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(persistence)) {
+	case "session":
+		return true, nil
+	case "persistent":
+		return false, nil
+	default:
+		return false, routes.Error(400, "invalid_persistence", "persistence must be session or persistent")
 	}
-	return nil
+}
+
+// BearerToken extracts a single bearer credential.
+// BearerToken 提取单个 Bearer 凭据。
+func BearerToken(header string) (string, error) {
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return "", routes.Error(401, "unauthorized", "missing or invalid bearer token")
+	}
+	return parts[1], nil
+}
+
+// MapError maps shared authentication errors, preserving explicit responses and cancellations.
+// MapError 映射通用认证错误，保留显式响应和取消语义。
+func MapError(ctx context.Context, err error) error {
+	if _, ok := errors.AsType[*httproute.Error](err); ok || httproute.RequestCanceled(ctx, err) {
+		return err
+	}
+	switch {
+	case errors.Is(err, auth.ErrLoginLocked), errors.Is(err, auth.ErrLockoutCapacity), errors.Is(err, store.ErrSessionLimitReached):
+		return routes.Error(401, "unauthorized", "invalid credentials")
+	case errors.Is(err, jwt.ErrStoreUnavailable):
+		return routes.Error(503, "auth_unavailable", "auth is unavailable")
+	case errors.Is(err, jwt.ErrUnauthorized):
+		return routes.Error(401, "unauthorized", "token invalid or expired")
+	case errors.Is(err, auth.ErrLockoutMissing), errors.Is(err, auth.ErrLockoutKeyRequired),
+		errors.Is(err, jwt.ErrManagerMisconfigured), errors.Is(err, jwt.ErrUserIDRequired), errors.Is(err, jwt.ErrSessionIDRequired):
+		return Misconfigured()
+	default:
+		return routes.Error(500, "auth_error", "auth failed")
+	}
+}
+
+// Misconfigured returns the public configuration error.
+// Misconfigured 返回公开的配置错误。
+func Misconfigured() error { return routes.Error(500, "auth_misconfigured", "auth is misconfigured") }
+
+// WriteError writes a mapped authentication failure from middleware.
+// WriteError 在中间件中写入映射后的认证错误。
+func WriteError(w http.ResponseWriter, err error) {
+	if e, ok := errors.AsType[*httproute.Error](err); ok {
+		response.WriteJSONError(w, e.Status, e.Code, e.Message)
+	}
 }

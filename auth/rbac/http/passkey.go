@@ -22,8 +22,8 @@ func (h *Handler) passkeyRoutes() []routes.Route {
 			p, ok := authcore.PrincipalFromContext(ctx)
 			return p.Subject, ok && p.Kind == authcore.PrincipalKindUser
 		},
-		Login:       h.handlePasskeyLogin,
-		AuthFailure: authFailure,
+		Login:        h.handlePasskeyLogin,
+		MapAuthError: mapAuthError,
 	}
 	result := transport.Routes(h.options.MaxBodyBytes, authhttp.LoginRateLimit(h.options.RateLimit))
 	for i := range result {
@@ -35,10 +35,10 @@ func (h *Handler) passkeyRoutes() []routes.Route {
 func (h *Handler) handlePasskeyLogin(ctx context.Context, flowID string, credential []byte) (any, error) {
 	tokens, ok, err := h.auth.LoginPasskey(ctx, h.options.Passkeys, flowID, credential)
 	if err != nil {
-		return nil, passkeyhttp.Failure(err, authFailure)
+		return nil, err
 	}
 	if !ok {
-		return nil, passkeyhttp.Failure(passkey.ErrRejected, authFailure)
+		return nil, passkey.ErrRejected
 	}
 	return responseFromTokens(tokens), nil
 }

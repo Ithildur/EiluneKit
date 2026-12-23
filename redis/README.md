@@ -19,6 +19,8 @@ if err != nil {
 
 `auth/store/redissession.Options.ReadTimeout` and `WriteTimeout` bound whole store operations, including calls that execute multiple Redis commands. Client socket timeouts apply to individual network reads and writes.
 
+If a Redis command returns or wraps `context.Canceled`, the session store and JWT manager preserve cancellation for `errors.Is`. Timeouts and other Redis command failures map to `store.ErrStoreUnavailable` and then `jwt.ErrStoreUnavailable`. Cancellation alone does not tell you whether a write took effect.
+
 Clients created directly with `github.com/redis/go-redis/v9` (aliased as `goredis` below) must enable context deadlines before being passed to the session store:
 
 ```go

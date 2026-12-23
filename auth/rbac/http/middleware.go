@@ -9,9 +9,10 @@ import (
 	authcore "github.com/Ithildur/EiluneKit/auth"
 	authjwt "github.com/Ithildur/EiluneKit/auth/jwt"
 	corerbac "github.com/Ithildur/EiluneKit/auth/rbac"
-	authstore "github.com/Ithildur/EiluneKit/auth/store"
 	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/http/routes"
+	"github.com/Ithildur/EiluneKit/internal/authroute"
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
 // Authenticator authenticates bearer tokens.
@@ -98,8 +99,8 @@ func (m Middleware) RequireRoleAndScope(role, scope string) func(http.Handler) h
 }
 
 func invalidRequirement(http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeAuthMisconfigured(w)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authroute.WriteError(w, authroute.Misconfigured())
 	})
 }
 
@@ -108,19 +109,17 @@ func (m Middleware) require(allowed func(authcore.Principal) bool) routes.Middle
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p, ctx, err := m.principal(r.Context(), r.Header.Get("Authorization"))
 			if err != nil {
-				writeAuthFailure(w, err)
+				authroute.WriteError(w, mapAuthError(r.Context(), err))
 				return
 			}
 			if !allowed(p) {
-				writeForbidden(w)
+				response.WriteJSONError(w, http.StatusForbidden, "forbidden", "forbidden")
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
-
-var errMissingBearer = errors.New("missing or invalid bearer token")
 
 func (m Middleware) principal(ctx context.Context, header string) (authcore.Principal, context.Context, error) {
 	if p, ok := authcore.PrincipalFromContext(ctx); ok {
@@ -129,9 +128,9 @@ func (m Middleware) principal(ctx context.Context, header string) (authcore.Prin
 	if m.Auth == nil {
 		return authcore.Principal{}, nil, corerbac.ErrServiceMisconfigured
 	}
-	token, ok := parseBearerHeader(header)
-	if !ok {
-		return authcore.Principal{}, nil, errMissingBearer
+	token, err := authroute.BearerToken(header)
+	if err != nil {
+		return authcore.Principal{}, nil, err
 	}
 	p, ok, err := m.Auth.AuthenticateBearer(ctx, token)
 	if err != nil {
@@ -150,56 +149,17 @@ func (m Middleware) rolePolicy() corerbac.RolePolicy {
 	return m.Roles
 }
 
-func parseBearerHeader(header string) (string, bool) {
-	parts := strings.Fields(header)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", false
-	}
-	return parts[1], true
-}
-
-func writeAuthFailure(w http.ResponseWriter, err error) {
-	status, code, message := authFailure(err)
-	response.WriteJSONError(w, status, code, message)
-}
-
-func authFailure(err error) (int, string, string) {
+func mapAuthError(ctx context.Context, err error) error {
 	switch {
-	case errors.Is(err, errMissingBearer):
-		return http.StatusUnauthorized, "unauthorized", errMissingBearer.Error()
-	case errors.Is(err, corerbac.ErrLoginLocked), errors.Is(err, corerbac.ErrLockoutCapacity), errors.Is(err, authstore.ErrSessionLimitReached):
-		return http.StatusUnauthorized, "unauthorized", "invalid credentials"
-	case errors.Is(err, authjwt.ErrStoreUnavailable):
-		return http.StatusServiceUnavailable, "auth_unavailable", "auth is unavailable"
-	case errors.Is(err, authjwt.ErrUnauthorized):
-		return http.StatusUnauthorized, "unauthorized", "token invalid or expired"
+	case httproute.RequestCanceled(ctx, err):
+		return err
 	case errors.Is(err, corerbac.ErrEventFailed):
-		return http.StatusInternalServerError, "auth_event_error", "auth event failed"
-	case isAuthMisconfigured(err):
-		return http.StatusInternalServerError, "auth_misconfigured", "auth is misconfigured"
+		return routes.Error(500, "auth_event_error", "auth event failed")
+	case errors.Is(err, corerbac.ErrServiceMisconfigured), errors.Is(err, corerbac.ErrUserStoreMissing),
+		errors.Is(err, corerbac.ErrPasswordVerifierMissing), errors.Is(err, corerbac.ErrTokenManagerMissing),
+		errors.Is(err, corerbac.ErrAPITokenStoreMissing), errors.Is(err, corerbac.ErrUserIDRequired):
+		return authroute.Misconfigured()
 	default:
-		return http.StatusInternalServerError, "auth_error", "auth failed"
+		return authroute.MapError(ctx, err)
 	}
-}
-
-func isAuthMisconfigured(err error) bool {
-	return errors.Is(err, corerbac.ErrServiceMisconfigured) ||
-		errors.Is(err, corerbac.ErrUserStoreMissing) ||
-		errors.Is(err, corerbac.ErrPasswordVerifierMissing) ||
-		errors.Is(err, corerbac.ErrTokenManagerMissing) ||
-		errors.Is(err, corerbac.ErrAPITokenStoreMissing) ||
-		errors.Is(err, corerbac.ErrUserIDRequired) ||
-		errors.Is(err, corerbac.ErrLockoutMissing) ||
-		errors.Is(err, corerbac.ErrLockoutKeyRequired) ||
-		errors.Is(err, authjwt.ErrManagerMisconfigured) ||
-		errors.Is(err, authjwt.ErrUserIDRequired) ||
-		errors.Is(err, authjwt.ErrSessionIDRequired)
-}
-
-func writeAuthMisconfigured(w http.ResponseWriter) {
-	response.WriteJSONError(w, http.StatusInternalServerError, "auth_misconfigured", "auth is misconfigured")
-}
-
-func writeForbidden(w http.ResponseWriter) {
-	response.WriteJSONError(w, http.StatusForbidden, "forbidden", "forbidden")
 }

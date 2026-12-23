@@ -3,8 +3,10 @@ package routes_test
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +21,15 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+func mustHandler(t *testing.T, list []routes.Route) http.Handler {
+	t.Helper()
+	h, err := routes.NewHandler(list, routes.HandlerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
 func TestNewHandlerRequestBoundary(t *testing.T) {
 	var calls []string
 	var logs bytes.Buffer
@@ -32,23 +43,25 @@ func TestNewHandlerRequestBoundary(t *testing.T) {
 			})
 		}
 	}
-	api := routes.NewBlueprintLegacy(routes.DefaultMiddleware(trace("endpoint")))
-	api.Get("/items/{id}", "", func(w http.ResponseWriter, r *http.Request, id string) {
-		_, _ = io.WriteString(w, id)
+	api := routes.NewBlueprint(routes.DefaultMiddleware(trace("endpoint")))
+	api.Get("/items/{id}", "", func(_ context.Context, req struct {
+		ID string `path:"id"`
+	}) (string, error) {
+		return req.ID, nil
 	})
-	api.Delete("/items/{id}", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
-	api.Post("/items", "", func(w http.ResponseWriter, r *http.Request) {
+	api.Add(routes.Route{Method: "DELETE", Path: "/items/{id}", Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })})
+	api.Add(routes.Route{Method: "POST", Path: "/items", Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, err := io.ReadAll(r.Body)
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	})
-	api.Get("/private", "", func(w http.ResponseWriter, r *http.Request) {
+	})})
+	api.Add(routes.Route{Method: "GET", Path: "/private", Auth: routes.AuthRequired, Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("unauthenticated request reached endpoint")
-	}, routes.Auth(routes.AuthRequired))
-	api.Get("/panic", "", func(http.ResponseWriter, *http.Request) { panic("endpoint failure") })
+	})})
+	api.Get("/panic", "", func(context.Context, struct{}) (struct{}, error) { panic("endpoint failure") })
 	boundary := func(next http.Handler) http.Handler {
 		limited := middleware.LimitBody(4)(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,10 +195,57 @@ func TestNewHandlerRequestBoundary(t *testing.T) {
 	}
 }
 
+func TestTypedRequestCancellation(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		ctx    context.Context
+		err    error
+		status int
+		level  string
+	}{
+		{canceled, context.Canceled, 0, "INFO"},
+		{canceled, fmt.Errorf("read: %w", context.Canceled), 0, "INFO"},
+		{t.Context(), canceled.Err(), 500, "ERROR"},
+		{canceled, context.DeadlineExceeded, 500, "ERROR"},
+		{canceled, errors.Join(context.Canceled, context.DeadlineExceeded), 500, "ERROR"},
+		{canceled, errors.Join(context.Canceled, routes.Error(409, "conflict", "busy")), 409, "WARN"},
+	} {
+		var logs bytes.Buffer
+		api := routes.NewBlueprint()
+		api.Get("/", "", func(ctx context.Context, _ struct{}) (string, error) {
+			routes.HTTP(ctx).Header().Set("X-Pending", "value")
+			return "unused", tc.err
+		}, routes.Use(middleware.AccessLog(middleware.AccessLogOptions{
+			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		})))
+		h := mustHandler(t, api.Routes())
+		var w httptest.ResponseRecorder
+		h.ServeHTTP(&w, httptest.NewRequestWithContext(tc.ctx, "GET", "/", nil))
+		var record struct {
+			Status   int    `json:"status"`
+			Level    string `json:"level"`
+			Canceled bool   `json:"canceled"`
+			Aborted  bool   `json:"aborted"`
+		}
+		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != tc.status || w.Header().Get("X-Pending") != "" || record.Status != tc.status ||
+			record.Level != tc.level || record.Canceled != (tc.status == 0) || record.Aborted {
+			t.Errorf("%v: response %d %v, log %s", tc.err, w.Code, w.Header(), logs.Bytes())
+		}
+	}
+}
+
 func TestNewHandlerDefaultsAndSnapshot(t *testing.T) {
-	b := routes.NewBlueprintLegacy()
-	b.Get("/item", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
-	b.Get("/private", "", func(w http.ResponseWriter, r *http.Request) { t.Error("auth bypass") }, routes.Auth(routes.AuthRequired))
+	b := routes.NewBlueprint()
+	b.Get("/item", "", func(context.Context, struct {
+		N int `query:"n"`
+	}) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	b.Get("/private", "", noContent, routes.Auth(routes.AuthRequired))
 	list := b.Routes()
 	mws := []routes.Middleware{func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -197,13 +257,15 @@ func TestNewHandlerDefaultsAndSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	routes.SuccessStatus(201)(&list[0])
+	routes.MapBindingError(func(*http.Request, routes.BindingError) error { return routes.Error(422, "bad", "bad") })(&list[0])
 	list[0].Method, list[0].Path, list[0].Handler = "POST", "/changed", http.NotFoundHandler()
 	mws[0] = nil
 	for _, test := range []struct {
 		method, path string
 		status       int
 	}{
-		{"GET", "/item", 204}, {"HEAD", "/item", 405},
+		{"GET", "/item", 204}, {"GET", "/item?n=bad", 400}, {"HEAD", "/item", 405},
 		{"GET", "/missing", 404}, {"GET", "/private", 401},
 	} {
 		w := httptest.NewRecorder()
@@ -239,12 +301,12 @@ func TestNewHandlerEmptyRoutes(t *testing.T) {
 
 func TestNewHandlerAllowUsesMatchingRoutes(t *testing.T) {
 	chi.RegisterMethod("PROPFIND")
-	b := routes.NewBlueprintLegacy()
-	endpoint := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }
-	b.Get("/items/{id}", "", endpoint)
-	b.Handle("PROPFIND", "/items/{id:[0-9]+}", "", endpoint)
-	b.Post("/other", "", endpoint)
-	h, err := routes.NewHandler(b.Routes(), routes.HandlerOptions{
+	endpoint := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	h, err := routes.NewHandler([]routes.Route{
+		{Method: "GET", Path: "/items/{id}", Handler: endpoint},
+		{Method: "PROPFIND", Path: "/items/{id:[0-9]+}", Handler: endpoint},
+		{Method: "POST", Path: "/other", Handler: endpoint},
+	}, routes.HandlerOptions{
 		MethodNotAllowed: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if chi.URLParam(r, "id") != "" || chi.RouteContext(r.Context()).RoutePattern() != "" {
 				t.Error("Allow probing changed the request route")

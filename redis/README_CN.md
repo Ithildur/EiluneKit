@@ -19,6 +19,8 @@ if err != nil {
 
 `auth/store/redissession.Options.ReadTimeout` 和 `WriteTimeout` 限制整次 store 操作，包括执行多条 Redis 命令的调用。client 的 socket 超时限制单次网络读写。
 
+如果 Redis 命令返回或包装了 `context.Canceled`，会话存储和 JWT 管理器都会保留取消语义，可用 `errors.Is` 判断。超时和其他 Redis 命令故障依次映射为 `store.ErrStoreUnavailable` 和 `jwt.ErrStoreUnavailable`。仅凭取消错误无法判断写入是否已生效。
+
 直接使用 `github.com/redis/go-redis/v9`（以下别名为 `goredis`）创建的 client，传入会话存储前必须启用 context deadline：
 
 ```go

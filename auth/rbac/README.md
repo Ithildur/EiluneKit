@@ -70,5 +70,6 @@ API tokens authenticate to `auth.PrincipalKindAPIToken`. They carry their own ro
 - Logout revokes the refresh session.
 - API tokens are generated once, returned as plaintext once, loaded by hash, and marked used only after the service accepts them.
 - Hooks may be called concurrently and must not retain `context.Context` after returning.
+- If a login or API token creation hook fails, the service attempts to revoke the session or delete the token with an independent five-second timeout. If that cleanup fails, the returned error wraps both causes and the service logs the failure at ERROR through `ServiceOptions.Logger` (default `slog.Default()`). The session or token may still be active.
 
 Use `auth/rbac/http` when the same service should be exposed through JSON bearer HTTP routes and role/scope middleware.

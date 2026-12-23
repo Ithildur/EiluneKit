@@ -50,6 +50,10 @@ if err := authHandler.Register(r); err != nil {
 
 ## 客户端会话流程
 
+密码登录使用强类型 JSON 绑定。缺少请求体、提交 `null` 或 JSON 格式错误时返回 `400 invalid_json`。
+
+请求已取消且认证回调返回 `context.Canceled` 或其包装错误时，不写入响应。如果只有子上下文被取消，认证回调失败仍返回 `500 auth_error`，登录事件失败仍返回 `500 auth_event_error`。登录事件失败时仍会尝试吊销已签发的会话。
+
 以下示例使用默认路径和 Cookie 名称，令牌值为占位符。固定口令认证可省略 `username`。`session` 创建浏览器会话 Cookie，`persistent` 让 Cookie 保留到刷新令牌过期。
 
 ```http
@@ -89,22 +93,9 @@ X-CSRF-Token: csrf-2
 
 ### 外层路由前缀
 
-默认 `BasePath` 为 `/auth`，刷新 Cookie 的路径也是 `/auth`。若应用在外层挂载 `/api`，浏览器访问的刷新路径变为 `/api/auth/refresh`，默认 Cookie 路径无法匹配，刷新会返回 `401`。请显式设置浏览器可见的路径。
+默认刷新 Cookie 路径取实际请求中的认证前缀，包含外层挂载和动态参数。例如，将 `BasePath: new("/tenants/{tenant}/auth")` 挂载到 `/api` 后，访问 `/api/tenants/acme/auth/login` 会得到路径为 `/api/tenants/acme/auth` 的刷新 Cookie。登录、刷新、退出和撤销会话都使用同一规则。
 
-```go
-authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
-	LoginAuthenticator: login,
-	RefreshCookiePath:  "/api/auth",
-})
-if err != nil {
-	return err
-}
-if err := routes.Mount(r, "/api", authHandler.Routes()); err != nil {
-	return err
-}
-```
-
-若直接使用 `BasePath: new("/api/auth")` 并调用 `authHandler.Register(r)`，刷新 Cookie 已默认使用 `/api/auth`，无需再加前缀。
+若反向代理移除了浏览器可见的前缀，请显式设置 `RefreshCookiePath`。例如，浏览器访问 `/api/auth/refresh` 而应用收到 `/auth/refresh` 时，设置 `RefreshCookiePath: "/api/auth"`。CSRF Cookie 路径单独配置，默认为 `/`。
 
 ## 固定口令
 
@@ -205,18 +196,18 @@ if err != nil {
 
 - `LoginAuthenticator`：必需的凭据校验入口
 - `BasePath`：`*string` 类型的路由前缀；`nil` 默认使用 `"/auth"`，`new("")` 选择根目录，`new("/api/auth")` 选择 `/api/auth`。非空前缀必须以单个斜线开头；尾斜线和首尾空白会被拒绝。
-- `RefreshCookiePath` 为浏览器可见的刷新 Cookie 绝对路径。默认使用 `BasePath`，空前缀时使用 `/`。详见[外层路由前缀](#外层路由前缀)。
+- `RefreshCookiePath` 为浏览器可见的刷新 Cookie 绝对路径。默认使用实际匹配的认证前缀，根路径使用 `/`。详见[外层路由前缀](#外层路由前缀)。
 - `CSRFCookiePath`：CSRF cookie 路径；默认 `/`
 - `RefreshCookieName`、`CSRFCookieName` 和 `CSRFHeaderName` 分别默认为 `refresh`、`csrf` 和 `X-CSRF-Token`。
 - `CookieSameSite`：可选的认证 cookie `SameSite` 覆盖项；零值保持基于 TLS / 代理推导的自动行为
 - `TrustedProxies`：登录限流和安全 cookie 协议判断使用的转发代理信任边界
 - `ClientIPHeaders`：登录锁定和限流接受的客户端 IP 头，按优先级排列。Nil 依次使用 `X-Forwarded-For`、`X-Real-IP`、`Forwarded`、`True-Client-IP`、`CF-Connecting-IP`；`[]string{}` 禁用这些头。非空列表替换默认值，例如 `[]string{"X-Forwarded-For"}`。非 nil 的 `RateLimit.ClientIPHeaders` 覆盖此配置。Cookie 协议判断独立处理。
 - `MaxBodyBytes`：认证端点请求体大小限制
-- `RateLimit`：登录限流配置
+- `RateLimit` 分别限制密码登录与通行密钥流程。仅启用内置限流时，两者才在 OpenAPI 中显式声明 429。`RateLimitOptions.WithClientIPDefaults` 返回补全缺省 IP 配置的副本。
 - `LoginLockout`：可选的登录失败锁定。凭据失败时记录 lockout key，达到阈值后拒绝该 key；登录成功后清除该 key。凭据错误、锁定和容量拒绝均返回 `401 unauthorized`，消息为 `invalid credentials`；独立请求限流返回 429。
 - `LoginLockoutKeyFunc`：可选的 `LoginLockout` key 函数；默认 key 使用精确客户端 IP。设置 `LoginLockout` 时，key 不能为空。只有 `LoginAuthenticator` 确实使用 username 时，才把 username 纳入 key。
 - `Events`：认证生命周期 hook。`Events.Login` 在凭据通过且 token 已签发后、cookie 和响应体写出前执行；返回错误会尝试吊销新的 refresh session 并让登录请求失败。hook 可能并发调用。
-- `Logger`：可选 `*slog.Logger`，用于记录认证生命周期 hook 失败和补偿吊销失败。
+- `Logger` 记录认证事件失败和补偿吊销失败。未配置时，仅通过 `slog.Default()` 记录补偿吊销失败。请求取消不影响这条日志。
 
 只有设置 `TrustedProxies` 才信任转发头。默认限流 key 使用 `RemoteAddr`。
 

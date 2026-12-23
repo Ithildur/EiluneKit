@@ -1,6 +1,7 @@
 package authhttp
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,9 +16,9 @@ import (
 	authsession "github.com/Ithildur/EiluneKit/auth/session"
 	captchahttp "github.com/Ithildur/EiluneKit/captcha/http"
 	"github.com/Ithildur/EiluneKit/clientip"
-	"github.com/Ithildur/EiluneKit/http/middleware"
 	"github.com/Ithildur/EiluneKit/http/routes"
 	"github.com/Ithildur/EiluneKit/internal/authroute"
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 	"github.com/Ithildur/EiluneKit/internal/routepath"
 
 	"github.com/go-chi/chi/v5"
@@ -32,8 +33,6 @@ type Handler struct {
 	captcha   routes.Middleware
 }
 
-const errAuthMisconfiguredCode = "auth_misconfigured"
-const errAuthMisconfiguredMessage = "auth is misconfigured"
 const eventRevokeTimeout = 5 * time.Second
 
 // NewHandler returns a Handler.
@@ -90,27 +89,12 @@ func (h *Handler) Routes() []routes.Route {
 		routes.DefaultTags("auth"),
 		routes.DefaultAuth(routes.AuthPublic),
 	)
-	loginOpts := []routes.RouteOption{
+	authRoutes.Post("/login", "Login", h.handleLogin,
 		routes.OperationID("authLogin"),
 		routes.JSONBody(routes.SchemaOf[loginRequest]("AuthLoginRequest"), true),
 		routes.JSONResponse(stdhttp.StatusOK, "Authenticated", routes.SchemaOf[loginResponse]("AuthLoginResponse")),
-		authroute.Errors(400, 401, 413, 415, 429, 500, 503),
-	}
-	if rate := LoginRateLimit(opts.RateLimit); rate != nil {
-		loginOpts = append(loginOpts, routes.Use(rate))
-	}
-	loginOpts = append(loginOpts, routes.Use(middleware.LimitBody(opts.MaxBodyBytes), middleware.RequireJSONBody))
-	if h.captcha != nil {
-		loginOpts = append(loginOpts,
-			routes.Use(h.captcha),
-			routes.Parameters(routes.Parameter{
-				Name: captchahttp.TokenHeader, In: routes.ParameterHeader, Required: true,
-				Schema: routes.SchemaOf[string](""),
-			}),
-			authroute.Errors(403),
-		)
-	}
-	authRoutes.Post("/login", "Login", authroute.JSON(h.handleLogin), loginOpts...)
+		authroute.PasswordLogin(opts.MaxBodyBytes, LoginRateLimit(opts.RateLimit), h.captcha),
+	)
 
 	refresh := routes.Use(h.requireRefreshCookie())
 	security := refreshSecurity(opts)
@@ -118,14 +102,14 @@ func (h *Handler) Routes() []routes.Route {
 		routes.OperationID("authRefresh"),
 		routes.JSONResponse(stdhttp.StatusOK, "Access token refreshed", routes.SchemaOf[refreshResponse]("AuthRefreshResponse")),
 		routes.Auth(routes.AuthRequired),
-		authroute.Errors(401, 500, 503),
+		authroute.ErrorResponses(401, 500, 503),
 		security, refresh,
 	)
 	authRoutes.Post("/logout", "Logout", h.handleLogout,
 		routes.OperationID("authLogout"),
 		routes.EmptyResponse(stdhttp.StatusNoContent, "Logged out"),
 		routes.Auth(routes.AuthRequired),
-		authroute.Errors(401, 500, 503),
+		authroute.ErrorResponses(401, 500, 503),
 		security, refresh,
 	)
 
@@ -137,26 +121,26 @@ func (h *Handler) Routes() []routes.Route {
 	sessions.Get("", "List sessions", h.handleListSessions,
 		routes.OperationID("authListSessions"),
 		routes.JSONResponse(stdhttp.StatusOK, "Sessions", routes.SchemaOf[sessionsResponse]("AuthSessionsResponse")),
-		authroute.Errors(401, 500, 501, 503),
+		authroute.ErrorResponses(401, 500, 501, 503),
 		bearer,
 	)
 	sessions.Delete("/current", "Revoke current session", h.handleDeleteCurrentSession,
 		routes.OperationID("authRevokeCurrentSession"),
 		routes.EmptyResponse(stdhttp.StatusNoContent, "Current session revoked"),
-		authroute.Errors(401, 500, 503),
+		authroute.ErrorResponses(401, 500, 503),
 		bearer,
 	)
 	sessions.Delete("", "Revoke all sessions for current user", h.handleDeleteAllSessions,
 		routes.OperationID("authRevokeAllSessions"),
 		routes.EmptyResponse(stdhttp.StatusNoContent, "Sessions revoked"),
-		authroute.Errors(401, 500, 503),
+		authroute.ErrorResponses(401, 500, 503),
 		bearer,
 	)
 	sessions.Delete("/{sid}", "Revoke a specific session for current user", h.handleDeleteSession,
 		routes.OperationID("authRevokeSession"),
 		routes.Parameters(routes.Parameter{Name: "sid", In: routes.ParameterPath, Required: true, Schema: routes.SchemaOf[string]("")}),
 		routes.EmptyResponse(stdhttp.StatusNoContent, "Session revoked"),
-		authroute.Errors(400, 401, 500, 503),
+		authroute.ErrorResponses(400, 401, 500, 503),
 		bearer,
 	)
 	authRoutes.Include("/sessions", sessions)
@@ -164,36 +148,34 @@ func (h *Handler) Routes() []routes.Route {
 	if opts.Passkeys != nil {
 		authRoutes.Add(h.passkeyRoutes()...)
 	}
-	return authroute.Routes(authRoutes, *opts.BasePath)
+	return authRoutes.RoutesAt(*opts.BasePath)
 }
 
 func (h *Handler) handleLogin(ctx context.Context, req loginRequest) (loginResponse, error) {
-	persistence := strings.ToLower(strings.TrimSpace(req.Persistence))
-	if persistence != "session" && persistence != "persistent" {
-		return loginResponse{}, routes.Error(stdhttp.StatusBadRequest, "invalid_persistence", "persistence must be session or persistent")
+	sessionOnly, err := authroute.ParsePersistence(req.Persistence)
+	if err != nil {
+		return loginResponse{}, err
 	}
-	sessionOnly := persistence == "session"
-
 	lockoutKey, err := h.checkLoginLockout(routes.HTTP(ctx).Request, req.Username)
 	if err != nil {
-		return loginResponse{}, routes.Error(authFailure(err))
+		return loginResponse{}, mapAuthError(ctx, err)
 	}
 
 	tokens, ok, err := h.service.Login(ctx, req.Username, req.Password, auth.IssueOptions{
 		SessionOnly: sessionOnly,
 	})
 	if err != nil {
-		return loginResponse{}, routes.Error(authFailure(err))
+		return loginResponse{}, mapAuthError(ctx, err)
 	}
 	if !ok {
 		if err := h.recordLoginFailure(ctx, lockoutKey); err != nil {
-			return loginResponse{}, routes.Error(authFailure(err))
+			return loginResponse{}, mapAuthError(ctx, err)
 		}
 		return loginResponse{}, routes.Error(stdhttp.StatusUnauthorized, "unauthorized", "invalid credentials")
 	}
 	if err := h.clearLoginLockout(ctx, lockoutKey); err != nil {
 		h.revokeIssuedRefresh(ctx, tokens.UserID, tokens.Refresh, "auth_login_lockout_clear_revoke_failed")
-		return loginResponse{}, routes.Error(authFailure(err))
+		return loginResponse{}, mapAuthError(ctx, err)
 	}
 	return h.completeLogin(ctx, tokens, req.Username, sessionOnly)
 }
@@ -206,9 +188,15 @@ func (h *Handler) completeLogin(ctx context.Context, tokens auth.Tokens, usernam
 		AccessExpiresAt:  tokens.AccessExpiresAt,
 		RefreshExpiresAt: tokens.RefreshExpiresAt,
 	}); err != nil {
-		h.logEventError(ctx, "auth_login_event_failed", err, slog.String("user_id", tokens.UserID), slog.Bool("session_only", sessionOnly))
+		canceled := httproute.RequestCanceled(ctx, err)
+		if !canceled && h.options.Logger != nil {
+			h.options.Logger.ErrorContext(ctx, "auth_login_event_failed", "user_id", tokens.UserID, "session_only", sessionOnly, "error", err)
+		}
 		h.revokeIssuedRefresh(ctx, tokens.UserID, tokens.Refresh, "auth_login_event_revoke_failed")
-		return loginResponse{}, routes.Error(stdhttp.StatusInternalServerError, errAuthEventCode, errAuthEventMessage)
+		if canceled {
+			return loginResponse{}, err
+		}
+		return loginResponse{}, routes.Error(stdhttp.StatusInternalServerError, "auth_event_error", "auth event failed")
 	}
 
 	csrf := h.setSessionCookies(ctx, tokens.Refresh, tokens.RefreshExpiresAt, sessionOnly)
@@ -274,26 +262,19 @@ func (h *Handler) revokeIssuedRefresh(ctx context.Context, userID, refresh, msg 
 	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), eventRevokeTimeout)
 	defer cancel()
 	if revokeErr := h.service.Logout(revokeCtx, refresh); revokeErr != nil {
-		h.logEventError(ctx, msg, revokeErr, slog.String("user_id", userID))
+		logger := cmp.Or(h.options.Logger, slog.Default())
+		logger.ErrorContext(revokeCtx, msg, "user_id", userID, "error", revokeErr)
 	}
-}
-
-func (h *Handler) logEventError(ctx context.Context, msg string, err error, attrs ...slog.Attr) {
-	if h.options.Logger == nil {
-		return
-	}
-	attrs = append(attrs, slog.Any("error", err))
-	h.options.Logger.LogAttrs(ctx, slog.LevelError, msg, attrs...)
 }
 
 func (h *Handler) handleRefresh(ctx context.Context, _ struct{}) (refreshResponse, error) {
 	refresh, ok := refreshTokenFromContext(ctx)
 	if !ok {
-		return refreshResponse{}, authMisconfigured()
+		return refreshResponse{}, authroute.Misconfigured()
 	}
 	result, ok, err := h.service.Refresh(ctx, refresh)
 	if err != nil {
-		return refreshResponse{}, routes.Error(authFailure(err))
+		return refreshResponse{}, mapAuthError(ctx, err)
 	}
 	if !ok {
 		return refreshResponse{}, routes.Error(stdhttp.StatusUnauthorized, "unauthorized", "refresh token invalid")
@@ -309,10 +290,10 @@ func (h *Handler) handleRefresh(ctx context.Context, _ struct{}) (refreshRespons
 func (h *Handler) handleLogout(ctx context.Context, _ struct{}) (struct{}, error) {
 	refresh, ok := refreshTokenFromContext(ctx)
 	if !ok {
-		return struct{}{}, authMisconfigured()
+		return struct{}{}, authroute.Misconfigured()
 	}
 	if err := h.service.Logout(ctx, refresh); err != nil && !errors.Is(err, authjwt.ErrUnauthorized) {
-		return struct{}{}, routes.Error(authFailure(err))
+		return struct{}{}, mapAuthError(ctx, err)
 	}
 	h.clearSessionCookies(ctx)
 	return struct{}{}, nil
@@ -321,14 +302,14 @@ func (h *Handler) handleLogout(ctx context.Context, _ struct{}) (struct{}, error
 func (h *Handler) handleListSessions(ctx context.Context, _ struct{}) (sessionsResponse, error) {
 	claims, ok := authjwt.ClaimsFromContext(ctx)
 	if !ok {
-		return sessionsResponse{}, authMisconfigured()
+		return sessionsResponse{}, authroute.Misconfigured()
 	}
 	sessions, err := h.service.Sessions(ctx, claims.Subject)
 	if errors.Is(err, auth.ErrSessionListUnsupported) {
 		return sessionsResponse{}, routes.Error(stdhttp.StatusNotImplemented, "session_list_unsupported", "session listing is unsupported")
 	}
 	if err != nil {
-		return sessionsResponse{}, routes.Error(authFailure(err))
+		return sessionsResponse{}, mapAuthError(ctx, err)
 	}
 	payload := sessionsResponse{
 		Sessions: make([]sessionResponse, 0, len(sessions)),
@@ -348,7 +329,7 @@ func (h *Handler) handleListSessions(ctx context.Context, _ struct{}) (sessionsR
 func (h *Handler) handleDeleteCurrentSession(ctx context.Context, _ struct{}) (struct{}, error) {
 	claims, ok := authjwt.ClaimsFromContext(ctx)
 	if !ok {
-		return struct{}{}, authMisconfigured()
+		return struct{}{}, authroute.Misconfigured()
 	}
 	return struct{}{}, h.revokeSession(ctx, claims, claims.SessionID)
 }
@@ -356,10 +337,10 @@ func (h *Handler) handleDeleteCurrentSession(ctx context.Context, _ struct{}) (s
 func (h *Handler) handleDeleteAllSessions(ctx context.Context, _ struct{}) (struct{}, error) {
 	claims, ok := authjwt.ClaimsFromContext(ctx)
 	if !ok {
-		return struct{}{}, authMisconfigured()
+		return struct{}{}, authroute.Misconfigured()
 	}
 	if err := h.service.RevokeAllSessions(ctx, claims.Subject); err != nil {
-		return struct{}{}, routes.Error(authFailure(err))
+		return struct{}{}, mapAuthError(ctx, err)
 	}
 	h.clearSessionCookies(ctx)
 	return struct{}{}, nil
@@ -368,7 +349,7 @@ func (h *Handler) handleDeleteAllSessions(ctx context.Context, _ struct{}) (stru
 func (h *Handler) handleDeleteSession(ctx context.Context, _ struct{}) (struct{}, error) {
 	claims, ok := authjwt.ClaimsFromContext(ctx)
 	if !ok {
-		return struct{}{}, authMisconfigured()
+		return struct{}{}, authroute.Misconfigured()
 	}
 	id := strings.TrimSpace(chi.URLParam(routes.HTTP(ctx).Request, "sid"))
 	if id == "" {
@@ -379,16 +360,12 @@ func (h *Handler) handleDeleteSession(ctx context.Context, _ struct{}) (struct{}
 
 func (h *Handler) revokeSession(ctx context.Context, claims authjwt.Claims, id string) error {
 	if _, err := h.service.RevokeSession(ctx, claims.Subject, id); err != nil {
-		return routes.Error(authFailure(err))
+		return mapAuthError(ctx, err)
 	}
 	if id == claims.SessionID {
 		h.clearSessionCookies(ctx)
 	}
 	return nil
-}
-
-func authMisconfigured() error {
-	return routes.Error(stdhttp.StatusInternalServerError, errAuthMisconfiguredCode, errAuthMisconfiguredMessage)
 }
 
 func (h *Handler) cookieConfigs(r *stdhttp.Request, sessionOnly bool) (authsession.CookieConfig, authsession.CookieConfig) {
@@ -402,6 +379,14 @@ func (h *Handler) cookieConfigs(r *stdhttp.Request, sessionOnly bool) (authsessi
 
 	refresh, csrf := cfg, cfg
 	refresh.Name, refresh.Path = h.options.RefreshCookieName, h.options.RefreshCookiePath
+	if refresh.Path == "" {
+		// A single-session revocation is one level deeper than the other endpoints.
+		// 撤销单个会话的路径比其他端点多一级。
+		refresh.Path, _, _ = strings.CutLast(r.URL.EscapedPath(), "/")
+		if r.Method == stdhttp.MethodDelete && !strings.HasSuffix(r.Pattern, "/sessions") {
+			refresh.Path, _, _ = strings.CutLast(refresh.Path, "/")
+		}
+	}
 	csrf.Name, csrf.Path = h.options.CSRFCookieName, h.options.CSRFCookiePath
 	return refresh, csrf
 }

@@ -162,7 +162,7 @@ func TestClearAllSessionsPreservesConcurrentSessionsAndNamespaces(t *testing.T) 
 	}
 }
 
-func TestStoreDeadlinesWithKitClient(t *testing.T) {
+func TestStoreContextWithKitClient(t *testing.T) {
 	client := newTestRedisClient(t)
 	store := newTestStore(t, client, Options{ReadTimeout: 20 * time.Millisecond, WriteTimeout: 20 * time.Millisecond})
 	for _, operation := range []struct {
@@ -173,6 +173,11 @@ func TestStoreDeadlinesWithKitClient(t *testing.T) {
 	} {
 		t.Run(operation.name, func(t *testing.T) {
 			ctx := t.Context()
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, err := operation.run(canceled, "user-1"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled operation: %v", err)
+			}
 			if err := client.Do(ctx, "CLIENT", "PAUSE", 250, "ALL").Err(); err != nil {
 				t.Fatal(err)
 			}

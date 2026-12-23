@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -80,32 +81,33 @@ func (s *testUserStore) GetUserByUsername(ctx context.Context, username string) 
 	return user, ok, nil
 }
 
-func newTestHandler(t *testing.T, options ...rbachttp.Options) (*rbachttp.Handler, *chi.Mux) {
+func testManager(t *testing.T) *authjwt.Manager {
 	t.Helper()
 	manager, err := authjwt.New("0123456789abcdef0123456789abcdef", authstore.NewMemoryStore())
 	if err != nil {
-		t.Fatalf("new jwt manager: %v", err)
+		t.Fatal(err)
 	}
-	service, err := corerbac.NewService(corerbac.ServiceOptions{
-		Users: newTestUserStore(corerbac.User{
-			ID:       "user-1",
-			Username: "alice",
-			Role:     "admin",
-			Scopes:   []string{"vm:read"},
-		}),
-		Passwords: corerbac.PasswordVerifierFunc(func(ctx context.Context, user corerbac.User, password string) (bool, error) {
+	return manager
+}
+
+func newTestHandler(t *testing.T, opts corerbac.ServiceOptions, httpOpts rbachttp.Options) (*rbachttp.Handler, *chi.Mux) {
+	t.Helper()
+	if opts.Tokens == nil {
+		opts.Tokens = testManager(t)
+	}
+	if opts.Users == nil {
+		opts.Users = newTestUserStore(corerbac.User{ID: "user-1", Username: "alice", Role: "admin", Scopes: []string{"vm:read"}})
+	}
+	if opts.Passwords == nil {
+		opts.Passwords = corerbac.PasswordVerifierFunc(func(_ context.Context, _ corerbac.User, password string) (bool, error) {
 			return password == "secret", nil
-		}),
-		Tokens: manager,
-	})
+		})
+	}
+	service, err := corerbac.NewService(opts)
 	if err != nil {
-		t.Fatalf("new service: %v", err)
+		t.Fatal(err)
 	}
-	var opts rbachttp.Options
-	if len(options) > 0 {
-		opts = options[0]
-	}
-	handler, err := rbachttp.NewHandler(service, opts)
+	handler, err := rbachttp.NewHandler(service, httpOpts)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -123,30 +125,14 @@ func TestEmptyPasswordPreservesLockoutAndShortCircuit(t *testing.T) {
 		MaxFailures: 2, Window: time.Minute, Lockout: time.Hour,
 		Now: func() time.Time { return now },
 	})}
-	manager, err := authjwt.New("0123456789abcdef0123456789abcdef", authstore.NewMemoryStore())
-	if err != nil {
-		t.Fatal(err)
-	}
 	verifications := 0
-	service, err := corerbac.NewService(corerbac.ServiceOptions{
-		Users: newTestUserStore(corerbac.User{ID: "user-1", Username: "alice"}),
+	_, router := newTestHandler(t, corerbac.ServiceOptions{
+		Lockout: lockout,
 		Passwords: corerbac.PasswordVerifierFunc(func(context.Context, corerbac.User, string) (bool, error) {
 			verifications++
 			return false, nil
 		}),
-		Tokens: manager, Lockout: lockout,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler, err := rbachttp.NewHandler(service, rbachttp.Options{RateLimit: &rbachttp.RateLimitOptions{Disabled: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	router := chi.NewRouter()
-	if err := handler.Register(router); err != nil {
-		t.Fatal(err)
-	}
+	}, rbachttp.Options{RateLimit: &rbachttp.RateLimitOptions{Disabled: true}})
 	wrong := `{"username":"alice","password":"wrong","persistence":"session"}`
 	empty := `{"username":"alice","password":"","persistence":"session"}`
 	if w := serve(router, http.MethodPost, "/auth/login", wrong, nil); w.Code != http.StatusUnauthorized {
@@ -181,7 +167,7 @@ func TestHandlerBasePath(t *testing.T) {
 		}
 	}
 	basePath := ""
-	h, router := newTestHandler(t, rbachttp.Options{BasePath: &basePath})
+	h, router := newTestHandler(t, corerbac.ServiceOptions{}, rbachttp.Options{BasePath: &basePath})
 	basePath = "changed"
 	if got := h.Routes()[0].Path; got != "/login" {
 		t.Fatalf("BasePath changed after construction: %q", got)
@@ -214,10 +200,45 @@ func decodePayload(t *testing.T, rec *httptest.ResponseRecorder) map[string]any 
 	return payload
 }
 
+type failedRevoke struct{ *authjwt.Manager }
+
+func (failedRevoke) RevokeRefresh(context.Context, string) error { return authjwt.ErrStoreUnavailable }
+
+func TestLoginEventCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var logs bytes.Buffer
+	_, router := newTestHandler(t, corerbac.ServiceOptions{
+		Tokens: failedRevoke{testManager(t)},
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		Events: corerbac.Events{OnLoginSuccess: func(request context.Context, _ authcore.Principal) error {
+			cancel()
+			child, stop := context.WithCancel(request)
+			stop()
+			return child.Err()
+		}},
+	}, rbachttp.Options{})
+	const body = `{"username":"alice","password":"secret","persistence":"session"}`
+	req := httptest.NewRequestWithContext(ctx, "POST", "/auth/login", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	var w httptest.ResponseRecorder
+	router.ServeHTTP(&w, req)
+	if w.Code != 0 || !strings.Contains(logs.String(), "auth_login_event_revoke_failed") {
+		t.Fatalf("canceled login: status=%d logs=%s", w.Code, &logs)
+	}
+
+	rec := serve(router, "POST", "/auth/login", body, nil)
+	if rec.Code != 500 || decodePayload(t, rec)["code"] != "auth_event_error" {
+		t.Fatalf("live request: %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestLoginRequiresPersistence(t *testing.T) {
-	_, router := newTestHandler(t)
+	_, router := newTestHandler(t, corerbac.ServiceOptions{}, rbachttp.Options{})
+	if rec := serve(router, http.MethodPost, "/auth/login", "null", nil); rec.Code != 400 || decodePayload(t, rec)["code"] != "invalid_json" {
+		t.Fatalf("null login: %d %s", rec.Code, rec.Body)
+	}
 	for _, body := range []string{
-		`null`,
 		`{"username":"alice","password":"secret"}`,
 		`{"username":"alice","password":"secret","persistence":""}`,
 		`{"username":"alice","password":"secret","persistence":"other"}`,
@@ -234,7 +255,7 @@ func TestLoginRequiresPersistence(t *testing.T) {
 }
 
 func TestHandlerLoginRefreshAndMeUseJSONBearerTokens(t *testing.T) {
-	_, router := newTestHandler(t)
+	_, router := newTestHandler(t, corerbac.ServiceOptions{}, rbachttp.Options{})
 	login := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"secret","persistence":"session"}`, nil)
 	if login.Code != http.StatusOK {
 		t.Fatalf("expected login status %d, got %d body=%s", http.StatusOK, login.Code, login.Body.String())
@@ -282,15 +303,8 @@ func TestHandlerLoginRefreshAndMeUseJSONBearerTokens(t *testing.T) {
 	}
 }
 
-func TestRoutesGenerateOpenAPI(t *testing.T) {
-	handler, _ := newTestHandler(t)
-	if _, err := openapi.Generate(handler.Routes(), openapi.Options{Title: "RBAC API", Version: "1"}); err != nil {
-		t.Fatalf("generate OpenAPI: %v", err)
-	}
-}
-
 func TestHandlerLoginRejectsMissingClientIP(t *testing.T) {
-	_, router := newTestHandler(t)
+	_, router := newTestHandler(t, corerbac.ServiceOptions{}, rbachttp.Options{})
 
 	rec := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"secret","persistence":"session"}`, func(req *http.Request) {
 		req.RemoteAddr = ""
@@ -305,32 +319,12 @@ func TestHandlerLoginRejectsMissingClientIP(t *testing.T) {
 }
 
 func TestHandlerLoginUsesBoundedLockoutKey(t *testing.T) {
-	manager, err := authjwt.New("0123456789abcdef0123456789abcdef", authstore.NewMemoryStore())
-	if err != nil {
-		t.Fatalf("new jwt manager: %v", err)
-	}
 	lockout := &captureLockout{}
-	service, err := corerbac.NewService(corerbac.ServiceOptions{
-		Users:     newTestUserStore(),
-		Passwords: corerbac.PasswordVerifierFunc(func(ctx context.Context, user corerbac.User, password string) (bool, error) { return false, nil }),
-		Tokens:    manager,
-		Lockout:   lockout,
-	})
-	if err != nil {
-		t.Fatalf("new service: %v", err)
-	}
 	headers := []string{"X-Real-IP"}
-	handler, err := rbachttp.NewHandler(service, rbachttp.Options{
+	_, router := newTestHandler(t, corerbac.ServiceOptions{Users: newTestUserStore(), Lockout: lockout}, rbachttp.Options{
 		TrustedProxies:  []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 		ClientIPHeaders: headers,
 	})
-	if err != nil {
-		t.Fatalf("new handler: %v", err)
-	}
-	router := chi.NewRouter()
-	if err := handler.Register(router); err != nil {
-		t.Fatalf("register handler: %v", err)
-	}
 	headers[0] = "X-Forwarded-For"
 
 	username := strings.Repeat("a", 900*1024)
@@ -380,31 +374,15 @@ func TestLoginLockoutFailuresHaveIdenticalResponses(t *testing.T) {
 					}
 				}
 			}
-			manager, err := authjwt.New("0123456789abcdef0123456789abcdef", authstore.NewMemoryStore())
-			if err != nil {
-				t.Fatal(err)
-			}
 			calls, events := 0, 0
-			service, err := corerbac.NewService(corerbac.ServiceOptions{
-				Users: newTestUserStore(corerbac.User{ID: "user-1", Username: "alice"}),
+			_, router := newTestHandler(t, corerbac.ServiceOptions{
+				Lockout: lockout,
 				Passwords: corerbac.PasswordVerifierFunc(func(_ context.Context, _ corerbac.User, password string) (bool, error) {
 					calls++
 					return password == "secret", nil
 				}),
-				Tokens: manager, Lockout: lockout,
 				Events: corerbac.Events{OnLoginFailure: func(context.Context, corerbac.LoginFailure) error { events++; return nil }},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			handler, err := rbachttp.NewHandler(service, rbachttp.Options{RateLimit: &rbachttp.RateLimitOptions{Disabled: true}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			router := chi.NewRouter()
-			if err := handler.Register(router); err != nil {
-				t.Fatal(err)
-			}
+			}, rbachttp.Options{RateLimit: &rbachttp.RateLimitOptions{Disabled: true}})
 			login := func(password string) *httptest.ResponseRecorder {
 				return serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"`+password+`","persistence":"session"}`, nil)
 			}
@@ -451,7 +429,14 @@ func TestLoginRateLimit(t *testing.T) {
 		{"disabled", rbachttp.Options{RateLimit: &rbachttp.RateLimitOptions{Disabled: true}}, http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, router := newTestHandler(t, tc.opts)
+			handler, router := newTestHandler(t, corerbac.ServiceOptions{}, tc.opts)
+			doc, err := openapi.Generate(handler.Routes(), openapi.Options{Title: "RBAC API", Version: "1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(doc, []byte(`"429":`)) != (tc.wantLast == 429) {
+				t.Fatal("rate limit response disagrees with login policy")
+			}
 			for i := range 6 {
 				rec := serve(router, http.MethodPost, "/auth/login", `{"username":"alice","password":"wrong","persistence":"session"}`, nil)
 				want := http.StatusUnauthorized
@@ -465,7 +450,7 @@ func TestLoginRateLimit(t *testing.T) {
 		})
 	}
 	for _, headers := range [][]string{nil, {}} {
-		_, router := newTestHandler(t, rbachttp.Options{
+		_, router := newTestHandler(t, corerbac.ServiceOptions{}, rbachttp.Options{
 			TrustedProxies:  []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 			ClientIPHeaders: []string{"X-Real-IP"},
 			RateLimit:       &rbachttp.RateLimitOptions{Requests: 1, IPv4PrefixBits: 32, ClientIPHeaders: headers},
@@ -487,7 +472,7 @@ func TestLoginRateLimit(t *testing.T) {
 }
 
 func TestHandlerLogoutRejectsInvalidRefreshTokenAsUnauthorized(t *testing.T) {
-	_, router := newTestHandler(t)
+	_, router := newTestHandler(t, corerbac.ServiceOptions{}, rbachttp.Options{})
 
 	rec := serve(router, http.MethodPost, "/auth/logout", `{"refresh_token":"not-a-jwt"}`, nil)
 	if rec.Code != http.StatusUnauthorized {

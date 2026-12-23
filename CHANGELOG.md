@@ -1,5 +1,48 @@
 # Changelog
 
+## v0.6.0 - Unreleased
+
+### Breaking
+
+#### Upgrading from v0.5.x
+
+- `routes.BlueprintLegacy`, `NewBlueprintLegacy` and the `routes.HandlerFunc` constraint have been removed. Use `routes.NewBlueprint()` with `func(context.Context, Req) (Resp, error)` and named `path` fields. For direct HTTP access, use `Blueprint.Add` with `Route.Handler` and read path values with `r.PathValue(name)`.
+- Replace `routes.Status` with `routes.SuccessStatus` for the default 2xx response. Use `routes.HTTP(ctx).SetStatus` for a per-request override, including 3xx–5xx responses. A custom route option must preserve the typed handler. Use `routes.Use` to wrap it with middleware. When upgrading from v0.5.0 or v0.5.1, also check the [v0.5.2 response changes](#v052---2026-12-23).
+- Replace `BindingFailure` and `BindingFailureKind` with `BindingError` and `BindingErrorKind`. Keep using `DefaultBindingErrorMapper` and `MapBindingError`. Compare `BindingError.Source` with `SourcePath`, `SourceQuery`, `SourceHeader` or `SourceBody`. The body source string changes from `"json"` to `"body"`. OpenAPI parameters still use `ParameterLocation`.
+- `Route.Responses` holds declarations and default errors. Use `responses, err := route.ResolvedResponses()` to include the inferred success response and omit bodies on typed HEAD responses. Mounting and OpenAPI generation reject conflicting body declarations on edited typed routes.
+- Undeclared named prefix parameters now default to required strings, including on typed routes. Bind them with `path` tags for conversion or validation. Named endpoint parameters read outside the request model must be declared with `routes.Parameters`.
+- Top-level `min` and `max` tags now constrain numeric path, query and header parameters before body decoding. Registration panics for unsupported fields, invalid or reversed bounds and explicit defaults outside the range. Remove unrelated tags and use keyed `routes.Parameter` literals.
+- Inferred parameter schemas use the underlying scalar type even when a named type defines JSON schema hooks. Move numeric bounds to `min` and `max` and regenerate clients. JSON bodies and explicit schemas retain their hooks.
+- Password login and RBAC refresh and logout now reject a JSON `null` body with `400 invalid_json` before field validation. Built-in authentication routes use typed error mappings and include `4XX` and `5XX` defaults in OpenAPI. A parent Blueprint’s binding mapper now applies to these typed request bodies.
+- The default refresh cookie path includes the actual mount prefix and dynamic path values. Set `RefreshCookiePath` if a proxy rewrites the public path. Clear old cookies at their original paths when changing scope.
+- Typed handlers and built-in authentication skip the response when both the request and the returned error indicate cancellation. This also covers JSON decoding, bearer validation and CAPTCHA verification. A canceled child alone retains the endpoint's error mapping. Explicit HTTP errors and deadlines retain their own handling.
+- Redis session commands that return or wrap `context.Canceled` now propagate cancellation through JWT. Check `errors.Is(err, context.Canceled)` separately from `ErrStoreUnavailable`. Redis timeouts and backend failures still report store unavailability.
+- Failed compensation after authentication events is logged at ERROR even if the request was canceled. Configure `authhttp.Options.Logger` or `rbac.ServiceOptions.Logger` to override `slog.Default()` for these failures. Use keyed `rbac.ServiceOptions` literals.
+- `middleware.AccessLog` records a normal canceled return without a final response or hijack at INFO with `status: 0` and `canceled: true`. Update `Skip` callbacks and log filters to distinguish these from panics (`aborted: true`).
+
+#### Additional changes for v0.4.6 users
+
+- Replace `routes.Router` and `NewRouter` with `Blueprint.Include` or combine `routes.WithPrefix` results and pass the final slice to `routes.NewHandler` or `routes.Mount`. Convert positional path arguments as described above. See the [Blueprint examples](http/routes/README.md#blueprint).
+- `response.WriteJSON` and `WriteJSONError` skip encoding for 1xx, 204, 205 and 304. Omit content for those responses in OpenAPI. Send a final status separately after informational responses. Use valid HTTP header names in parameter declarations.
+- Regenerate clients for pointer nullability, Base64 strings for default-encoded byte arrays and UUID strings. These schema changes preserve the JSON payloads.
+- RBAC password login requires `persistence`. Send `"persistent"` for the former default or `"session"` for a session-only login. Read `access_expires_at` instead of `expires_at` in RBAC password login, passkey login and refresh responses. Cookie authentication still returns `expires_at`.
+- Implement `rbac.TokenManager.RotateRefreshTokensIf` in place of separate refresh validation and rotation. Call `allow(subject)` synchronously once after validation and rotate only on approval while the token remains valid.
+- Custom `store.SessionStore.RotateRefresh` implementations must check session expiry, owner, user version and the previous refresh ID atomically. Keep Redis and application clocks synchronized. Handle errors from `redissession.New` and `NewWithLimit` for nil clients, missing `ContextTimeoutEnabled` or negative limits.
+- Use `auth.NewStaticPassword`, `auth.ValidateStaticPassword` and `auth.VerifyCredential` in place of the removed `auth/http` wrappers. Import lockout types, constructors, capacity policies and `LockedError` from `auth` instead of `auth/rbac`.
+- Session cookie writers accept any value with `Header() http.Header`. Direct calls still work. Wrap callbacks that require the old `http.ResponseWriter` signature. Replace the removed `logging` attribute constructors with their `log/slog` equivalents.
+
+### Added
+
+- Numeric parameters support independent, inclusive `min` and `max` bounds. `Parameter.Bounds()` returns the declared values and OpenAPI emits exact integer limits. Use `errors.Is(err, strconv.ErrRange)` on a `BindingError` to identify range errors.
+- `routes.HTTP(ctx)` returns an exported `*routes.HTTPState`. Set pending headers, cookies and a final status from 200 through 599. Dynamic 204, 205 and 304 discard the result. Declare additional JSON or empty responses explicitly.
+- `authhttp.RateLimitOptions.WithClientIPDefaults` copies login rate-limit settings and fills missing trusted proxies and client IP headers.
+
+### Fixed
+
+- Changing a typed route's success status or binding mapper no longer reconfigures previously mounted handlers.
+- OpenAPI generation detects cyclic `JSONSchemaAlias` chains and reports the affected operation.
+- Password login and passkey ceremonies declare an explicit OpenAPI 429 response only when their built-in limiter is enabled.
+
 ## v0.5.2 - 2026-12-23
 
 ### Breaking

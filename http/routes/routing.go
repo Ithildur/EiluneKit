@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -54,19 +55,18 @@ type Route struct {
 	OperationID string
 	Parameters  []Parameter
 	RequestBody *RequestBody
-	Responses   map[string]Response
-	Security    []SecurityRequirement
+	// Responses contains declarations and default errors. Use ResolvedResponses for the full contract.
+	// Responses 包含显式声明和默认错误响应。完整契约由 ResolvedResponses 返回。
+	Responses map[string]Response
+	Security  []SecurityRequirement
 }
 
 // Clone returns a copy of r.
 // Clone 返回 r 的副本。
 func (r Route) Clone() Route {
 	out := r
-	if h, ok := r.Handler.(*modelHandler); ok {
-		out.Handler = new(*h)
-	}
-	out.Tags = append([]string(nil), r.Tags...)
-	out.Middleware = append([]Middleware(nil), r.Middleware...)
+	out.Tags = slices.Clone(r.Tags)
+	out.Middleware = slices.Clone(r.Middleware)
 	out.Parameters = slices.Clone(r.Parameters)
 	if r.RequestBody != nil {
 		out.RequestBody = new(r.RequestBody.clone())
@@ -133,11 +133,11 @@ func MountWithOptions(r chi.Router, prefix string, routes []Route, opts MountOpt
 		}
 
 		handler := raw.Handler
-		if params, ok := handler.(interface {
-			bindPath(string) (http.HandlerFunc, error)
-		}); ok {
-			handler, err = params.bindPath(path)
-			if err != nil {
+		if h, ok := handler.(typedHandler); ok {
+			if err := h.validatePath(path, withPathParameters(prefix, raw.Parameters)); err != nil {
+				return fmt.Errorf("routes: route[%d] %s %s: %w", i, method, path, err)
+			}
+			if err := h.validateResponses(raw); err != nil {
 				return fmt.Errorf("routes: route[%d] %s %s: %w", i, method, path, err)
 			}
 		}
@@ -163,6 +163,19 @@ func MountWithOptions(r chi.Router, prefix string, routes []Route, opts MountOpt
 		r.Method(rt.Method, rt.Path, wrap(rt.Handler, rt.Middleware))
 	}
 	return nil
+}
+
+func isNilHandler(h http.Handler) bool {
+	if h == nil {
+		return true
+	}
+	v := reflect.ValueOf(h)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 func wrap(handler http.Handler, middleware []Middleware) http.Handler {
@@ -260,13 +273,13 @@ func WithMiddleware(routes []Route, mws ...Middleware) []Route {
 
 // WithPrefix returns routes with prefix applied.
 // Empty paths add no suffix; slash paths preserve their trailing slash.
-// Typed handlers declare prefix parameters. Other handlers default to required strings.
+// Unbound prefix parameters default to required strings.
 // Existing path parameter metadata takes precedence.
 // Non-empty paths and prefixes start with a single slash; prefixes have no trailing slash.
 // Invalid path or prefix syntax and empty combined paths panic.
 // WithPrefix 返回添加 prefix 后的路由副本。
 // 空 path 不添加后缀；斜线路径保留尾斜线。
-// 强类型处理函数需声明前缀参数，其他处理函数的前缀参数默认为必填字符串。
+// 未绑定的前缀参数默认为必填字符串。
 // 已有的 path 参数元数据优先。
 // 非空路径和前缀以单个斜线开头；前缀没有尾斜线。
 // 路径或前缀语法无效、组合后路径为空时 panic。
@@ -284,13 +297,32 @@ func WithPrefix(prefix string, routes []Route) []Route {
 			panic("routes: " + err.Error())
 		}
 		out[i].Path = path
-		// Typed models declare their own prefix fields. Inferring extras would hide mismatches.
-		// 强类型模型自行声明前缀字段，自动补齐会掩盖不匹配。
-		if _, typed := out[i].Handler.(*modelHandler); !typed {
-			out[i].Parameters = withPathParameters(prefix, out[i].Parameters)
-		}
+		out[i].Parameters = withPathParameters(prefix, out[i].Parameters)
 	}
 	return out
+}
+
+func pathParamNames(path string) []string {
+	names := make([]string, 0)
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '{':
+			end := routepath.ParamEnd(path, i)
+			if end < 0 {
+				return names
+			}
+			name, _, _ := strings.Cut(path[i+1:end], ":")
+			if name != "" {
+				names = append(names, name)
+			}
+			i = end
+		case '*':
+			if i+1 == len(path) {
+				names = append(names, "*")
+			}
+		}
+	}
+	return names
 }
 
 func withPathParameters(path string, params []Parameter) []Parameter {

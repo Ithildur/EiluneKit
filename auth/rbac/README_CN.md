@@ -70,5 +70,6 @@ API token 会认证为 `auth.PrincipalKindAPIToken`，角色和 scope 来自 `AP
 - Logout 会吊销 refresh session。
 - API token 只生成一次、只返回一次明文，按 hash 加载，并且只在 service 接受后标记为已使用。
 - hook 可能并发调用，返回后不得继续持有 `context.Context`。
+- 登录成功或 API token 创建后的 hook 失败时，服务会尝试吊销会话或删除 token，使用独立的五秒超时。补偿失败时，返回的错误保留两个原因，并通过 `ServiceOptions.Logger`（默认 `slog.Default()`）记录 ERROR 日志。此时会话或 token 仍可能有效。
 
 需要通过 JSON bearer HTTP 路由和角色/scope middleware 暴露同一套服务时，使用 `auth/rbac/http`。

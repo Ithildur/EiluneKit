@@ -19,8 +19,8 @@ func (h *Handler) passkeyRoutes() []routes.Route {
 			claims, ok := authjwt.ClaimsFromContext(ctx)
 			return claims.Subject, ok
 		},
-		Login:       h.handlePasskeyLogin,
-		AuthFailure: authFailure,
+		Login:        h.handlePasskeyLogin,
+		MapAuthError: mapAuthError,
 	}
 	result := transport.Routes(h.options.MaxBodyBytes, LoginRateLimit(h.options.RateLimit))
 	for i := range result {
@@ -32,7 +32,7 @@ func (h *Handler) passkeyRoutes() []routes.Route {
 func (h *Handler) handlePasskeyLogin(ctx context.Context, flowID string, credential []byte) (any, error) {
 	tokens, sessionOnly, err := h.service.LoginPasskey(ctx, h.options.Passkeys, flowID, credential)
 	if err != nil {
-		return nil, passkeyhttp.Failure(err, authFailure)
+		return nil, err
 	}
 	return h.completeLogin(ctx, tokens, "", sessionOnly)
 }

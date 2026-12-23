@@ -1,9 +1,11 @@
 package rbac
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -23,6 +25,7 @@ type Service struct {
 	apiTokens APITokenStore
 	lockout   authcore.Lockout
 	events    Events
+	logger    *slog.Logger
 	now       func() time.Time
 }
 
@@ -36,6 +39,9 @@ type ServiceOptions struct {
 	Lockout   authcore.Lockout
 	Events    Events
 	Now       func() time.Time
+	// Logger records failed compensation after event errors. Nil uses slog.Default().
+	// Logger 记录事件失败后的补偿错误。nil 时使用 slog.Default()。
+	Logger *slog.Logger
 }
 
 // NewService returns a Service.
@@ -69,6 +75,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		apiTokens: opts.APITokens,
 		lockout:   lockout,
 		events:    opts.Events,
+		logger:    cmp.Or(opts.Logger, slog.Default()),
 		now:       now,
 	}, nil
 }
@@ -192,6 +199,7 @@ func (s *Service) issueTokens(ctx context.Context, user User, sessionOnly bool) 
 		revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), eventRevokeTimeout)
 		defer cancel()
 		if revokeErr := s.tokens.RevokeRefresh(revokeCtx, refresh); revokeErr != nil {
+			s.logger.ErrorContext(revokeCtx, "auth_login_event_revoke_failed", "user_id", user.ID, "error", revokeErr)
 			return Tokens{}, false, fmt.Errorf("%w: login success hook failed: %w; revoke refresh: %w", ErrEventFailed, err, revokeErr)
 		}
 		return Tokens{}, false, fmt.Errorf("%w: login success hook failed: %w", ErrEventFailed, err)
@@ -339,6 +347,7 @@ func (s *Service) CreateAPIToken(ctx context.Context, req CreateAPITokenRequest)
 		deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), eventRevokeTimeout)
 		defer cancel()
 		if _, _, deleteErr := s.apiTokens.DeleteAPIToken(deleteCtx, token.ID); deleteErr != nil {
+			s.logger.ErrorContext(deleteCtx, "auth_token_event_delete_failed", "token_id", token.ID, "error", deleteErr)
 			return CreatedAPIToken{}, fmt.Errorf("%w: token created hook failed: %w; delete api token: %w", ErrEventFailed, err, deleteErr)
 		}
 		return CreatedAPIToken{}, fmt.Errorf("%w: token created hook failed: %w", ErrEventFailed, err)

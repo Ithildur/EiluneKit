@@ -126,6 +126,6 @@ Cap 从组件的 `solve` 事件取得 `event.detail.token`。Turnstile 和 reCAP
 | `captcha.ErrMisconfigured` | 500 | `captcha_misconfigured` |
 | `captcha.ErrUnavailable` 或未知自定义错误 | 503 | `captcha_unavailable` |
 
-无效、过期、已消费的 token 以及策略不匹配均被拒绝。服务商明确报告的凭据错误归为配置错误；网络故障、无法识别或格式错误的响应归为上游不可用。请求 context 的取消可以通过 `errors.Is` 判断。错误文本不包含 secret、token、上游原始响应或传输错误文本。HTTP 响应复用 `response.ErrorResponse`；应用可以包装 `Verify`，使用自己的 logger 记录客户端错误。
+无效、过期、已消费的 token 以及策略不匹配均被拒绝。服务商明确报告的凭据错误归为配置错误；网络故障、无法识别或格式错误的响应归为上游不可用。请求 context 的取消可以通过 `errors.Is` 判断。请求已取消且验证返回 `context.Canceled` 或其包装错误时，中间件终止处理，不写入响应。错误文本不包含 secret、token、上游原始响应或传输错误文本。HTTP 响应复用 `response.ErrorResponse`；应用可以包装 `Verify`，使用自己的 logger 记录客户端错误。
 
 协议参考：[Cap](https://trycap.dev/guide/)、[Turnstile](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/)、[reCAPTCHA 验证](https://developers.google.com/recaptcha/docs/verify)、[reCAPTCHA v3](https://developers.google.com/recaptcha/docs/v3)。

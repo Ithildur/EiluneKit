@@ -9,9 +9,7 @@ import (
 
 // Blueprint registers typed endpoints and composes routes at startup.
 // Blueprint 在启动时注册强类型端点并组合路由。
-type Blueprint struct{ blueprint }
-
-type blueprint struct {
+type Blueprint struct {
 	routes   []Route
 	defaults routeDefaults
 }
@@ -55,17 +53,9 @@ func DefaultMiddleware(mw ...Middleware) BlueprintOption {
 	}
 }
 
-// RouteOption modifies a route before it is added.
-// RouteOption 在路由加入前修改路由。
+// RouteOption modifies a route. Preserve Handler on typed routes and use [Use] for middleware.
+// RouteOption 修改路由。强类型路由应保留 Handler，使用 [Use] 添加中间件。
 type RouteOption func(*Route)
-
-func applyOptions(route *Route, opts []RouteOption) {
-	for _, opt := range opts {
-		if opt != nil {
-			opt(route)
-		}
-	}
-}
 
 // Tags appends Route.Tags.
 // Tags 追加 Route.Tags。
@@ -127,17 +117,13 @@ func IncludeMiddleware(mw ...Middleware) IncludeOption {
 // NewBlueprint returns an empty Blueprint.
 // NewBlueprint 返回空 Blueprint。
 func NewBlueprint(opts ...BlueprintOption) *Blueprint {
-	return &Blueprint{newBlueprint(opts)}
-}
-
-func newBlueprint(opts []BlueprintOption) blueprint {
 	var cfg routeDefaults
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	return blueprint{defaults: cfg}
+	return &Blueprint{defaults: cfg}
 }
 
 // Add adds routes.
@@ -146,11 +132,8 @@ func newBlueprint(opts []BlueprintOption) blueprint {
 // Add 添加路由。
 // Blueprint 会保留自己的副本。
 // 非空路径未以单个斜线开头或含首尾空白时 panic。
-func (b *blueprint) Add(routeList ...Route) {
-	b.addOwned(cloneRoutes(routeList)...)
-}
-
-func (b *blueprint) addOwned(owned ...Route) {
+func (b *Blueprint) Add(routeList ...Route) {
+	owned := cloneRoutes(routeList)
 	for i := range owned {
 		if err := routepath.Validate(owned[i].Path); err != nil {
 			panic("routes: " + err.Error())
@@ -160,7 +143,7 @@ func (b *blueprint) addOwned(owned ...Route) {
 	b.routes = append(b.routes, owned...)
 }
 
-func (b *blueprint) withDefaults(route Route) Route {
+func (b *Blueprint) withDefaults(route Route) Route {
 	if len(b.defaults.tags) > 0 {
 		route.Tags = slices.Concat(b.defaults.tags, route.Tags)
 	}
@@ -170,8 +153,9 @@ func (b *blueprint) withDefaults(route Route) Route {
 	if len(b.defaults.middleware) > 0 {
 		route.Middleware = slices.Concat(b.defaults.middleware, route.Middleware)
 	}
-	if h, ok := route.Handler.(*modelHandler); ok && h.mapBindingError == nil {
+	if h, ok := route.Handler.(typedHandler); ok && h.mapBindingError == nil && b.defaults.mapBindingError != nil {
 		h.mapBindingError = b.defaults.mapBindingError
+		route.Handler = h
 	}
 	return route
 }
@@ -180,7 +164,7 @@ func (b *blueprint) withDefaults(route Route) Route {
 // Prefix follows [WithPrefix]; invalid prefixes and empty combined paths panic.
 // Include 在 prefix 下添加子路由。
 // prefix 遵循 [WithPrefix] 的规则；无效前缀或组合后路径为空时 panic。
-func (b *blueprint) Include(prefix string, child interface{ RoutesAt(string) []Route }, opts ...IncludeOption) {
+func (b *Blueprint) Include(prefix string, child interface{ RoutesAt(string) []Route }, opts ...IncludeOption) {
 	var cfg routeDefaults
 	for _, opt := range opts {
 		if opt != nil {
@@ -189,11 +173,9 @@ func (b *blueprint) Include(prefix string, child interface{ RoutesAt(string) []R
 	}
 
 	routeList := child.RoutesAt(prefix)
-	// Only the built-in blueprints guarantee fresh copies.
-	// 只有内置蓝图保证返回独立副本。
-	switch child.(type) {
-	case *Blueprint, *BlueprintLegacy:
-	default:
+	// Only Blueprint guarantees fresh copies.
+	// 只有 Blueprint 保证返回独立副本。
+	if _, ok := child.(*Blueprint); !ok {
 		routeList = cloneRoutes(routeList)
 	}
 	for i := range routeList {
@@ -212,17 +194,17 @@ func (b *blueprint) Include(prefix string, child interface{ RoutesAt(string) []R
 
 // Routes returns a copy of the routes.
 // Routes 返回路由副本。
-func (b *blueprint) Routes() []Route {
+func (b *Blueprint) Routes() []Route {
 	return cloneRoutes(b.routes)
 }
 
 // RoutesAt returns route copies with prefix applied according to [WithPrefix].
 // Use the returned routes for both mounting and API contract generation.
-// Typed handlers declare prefix parameters. Other handlers default to required strings.
+// Unbound prefix parameters default to required strings.
 // RoutesAt 按 [WithPrefix] 的规则返回已添加 prefix 的路由副本。
 // 将返回的路由同时用于挂载和 API 契约生成。
-// 强类型处理函数需声明前缀参数，其他处理函数的前缀参数默认为必填字符串。
-func (b *blueprint) RoutesAt(prefix string) []Route {
+// 未绑定的前缀参数默认为必填字符串。
+func (b *Blueprint) RoutesAt(prefix string) []Route {
 	return WithPrefix(prefix, b.routes)
 }
 
@@ -230,7 +212,7 @@ func (b *blueprint) RoutesAt(prefix string) []Route {
 // Registration conflicts panic; see [MountWithOptions].
 // Mount 在 router 上注册路由。
 // 注册冲突会 panic；参见 [MountWithOptions]。
-func (b *blueprint) Mount(router chi.Router) error {
+func (b *Blueprint) Mount(router chi.Router) error {
 	return b.MountAt(router, "")
 }
 
@@ -238,18 +220,18 @@ func (b *blueprint) Mount(router chi.Router) error {
 // Registration conflicts panic; see [MountWithOptions].
 // MountAt 在 prefix 下注册路由，路径规则遵循 [WithPrefix]。
 // 注册冲突会 panic；参见 [MountWithOptions]。
-func (b *blueprint) MountAt(router chi.Router, prefix string) error {
+func (b *Blueprint) MountAt(router chi.Router, prefix string) error {
 	return Mount(router, prefix, b.routes)
 }
 
 // ExportJSON exports route metadata as JSON.
 // ExportJSON 将路由元数据导出为 JSON。
-func (b *blueprint) ExportJSON() ([]byte, error) {
+func (b *Blueprint) ExportJSON() ([]byte, error) {
 	return ExportJSON(b.routes)
 }
 
 // ExportMarkdown exports route metadata as Markdown.
 // ExportMarkdown 将路由元数据导出为 Markdown。
-func (b *blueprint) ExportMarkdown() (string, error) {
+func (b *Blueprint) ExportMarkdown() (string, error) {
 	return ExportMarkdown(b.routes)
 }

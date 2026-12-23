@@ -63,13 +63,13 @@ func TestMountRejectsConflictingRoutes(t *testing.T) {
 
 func TestMountCannotOverwriteAuthentication(t *testing.T) {
 	mux := chi.NewRouter()
-	private := routes.NewBlueprintLegacy(routes.DefaultAuth(routes.AuthRequired))
-	private.Get("/account", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	private := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired))
+	private.Get("/account", "", noContent)
 	if err := private.MountAt(mux, "/api"); err != nil {
 		t.Fatal(err)
 	}
-	public := routes.NewBlueprintLegacy()
-	public.Get("/account", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusAccepted) })
+	public := routes.NewBlueprint()
+	public.Get("/account", "", noContent, routes.SuccessStatus(http.StatusAccepted))
 	assertRouteConflict(t, mux, "/api", public.Routes(), "GET", "/api/account")
 	for _, authenticated := range []bool{false, true} {
 		request := httptest.NewRequest(http.MethodGet, "/api/account", nil)
@@ -121,10 +121,8 @@ func TestMountUsesEffectiveMethodRegistrations(t *testing.T) {
 	mux.Get("/users/{name}", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, "get/"+r.PathValue("name"))
 	})
-	api := routes.NewBlueprintLegacy()
-	api.Get("/users/{name}/posts", "", func(w http.ResponseWriter, r *http.Request, name string) {
-		_, _ = fmt.Fprint(w, "posts/"+name)
-	})
+	api := routes.NewBlueprint()
+	api.Add(routes.Route{Method: "GET", Path: "/users/{name}/posts", Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = fmt.Fprint(w, "posts/"+r.PathValue("name")) })})
 	if err := api.Mount(mux); err != nil {
 		t.Fatal(err)
 	}
@@ -158,13 +156,9 @@ func TestMountUsesEffectiveSubrouterMethods(t *testing.T) {
 			mux.Get(test.overridden+"/*", func(w http.ResponseWriter, r *http.Request) {
 				_, _ = fmt.Fprint(w, "override/"+r.PathValue("name"))
 			})
-			api := routes.NewBlueprintLegacy()
-			api.Get(test.overridden, "", func(w http.ResponseWriter, r *http.Request, name string) {
-				_, _ = fmt.Fprint(w, "get/"+name)
-			})
-			api.Post(test.mounted, "", func(w http.ResponseWriter, r *http.Request, id string) {
-				_, _ = fmt.Fprint(w, "post/"+id)
-			})
+			api := routes.NewBlueprint()
+			api.Add(routes.Route{Method: "GET", Path: test.overridden, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = fmt.Fprint(w, "get/"+r.PathValue("name")) })})
+			api.Add(routes.Route{Method: "POST", Path: test.mounted, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = fmt.Fprint(w, "post/"+r.PathValue("id")) })})
 			if err := api.Mount(mux); err != nil {
 				t.Fatal(err)
 			}

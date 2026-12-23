@@ -33,17 +33,15 @@ func TestMountApplicationAuthentication(t *testing.T) {
 				})
 			}
 			called := false
-			api := routes.NewBlueprintLegacy(routes.DefaultMiddleware(authenticate))
-			api.Get("/protected", "Protected", func(w http.ResponseWriter, r *http.Request) {
+			api := routes.NewBlueprint(routes.DefaultMiddleware(authenticate))
+			api.Get("/protected", "Protected", func(ctx context.Context, _ struct{}) (struct{}, error) {
 				called = true
-				if r.Context().Value(principalKey{}) != "account-1" {
+				if ctx.Value(principalKey{}) != "account-1" {
 					t.Error("application principal was lost")
 				}
-				w.WriteHeader(http.StatusNoContent)
+				return struct{}{}, nil
 			}, routes.Auth(routes.AuthRequired))
-			api.Get("/public", "Public", func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusNoContent)
-			}, routes.Auth(routes.AuthPublic))
+			api.Get("/public", "Public", noContent, routes.Auth(routes.AuthPublic))
 			mux := chi.NewRouter()
 			var unauthorized http.Handler
 			if test.custom {

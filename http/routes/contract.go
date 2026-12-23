@@ -50,15 +50,38 @@ const (
 )
 
 // Parameter describes one operation parameter.
-// Path parameters must be required.
+// Path parameters must be required. Inferred parameters use the underlying
+// scalar type for Schema, independent of JSON encoding methods.
 // Parameter 描述一个 operation 参数。
-// Path 参数必须为 required。
+// Path 参数必须为 required。自动推导的参数使用基础标量类型生成 Schema，不受 JSON 编码方法影响。
 type Parameter struct {
 	Name        string
 	In          ParameterLocation
 	Description string
 	Required    bool
 	Schema      SchemaRef
+	bounds      *parameterBounds
+}
+
+type parameterBounds struct {
+	min, max reflect.Value
+}
+
+// Bounds returns the inclusive min and max of a typed parameter.
+// Each bound has the parameter's built-in numeric type, or is nil if omitted.
+// Bounds 返回强类型参数的下限和上限（含边界）。
+// 边界使用参数对应的内置数值类型，未声明时为 nil。
+func (p Parameter) Bounds() (min, max any) {
+	if p.bounds == nil {
+		return nil, nil
+	}
+	if p.bounds.min.IsValid() {
+		min = p.bounds.min.Interface()
+	}
+	if p.bounds.max.IsValid() {
+		max = p.bounds.max.Interface()
+	}
+	return min, max
 }
 
 // RequestBody describes an operation request body.
@@ -160,9 +183,6 @@ func Respond(status string, response Response) RouteOption {
 	return func(r *Route) {
 		if r.Responses == nil {
 			r.Responses = make(map[string]Response)
-		}
-		if h, ok := r.Handler.(*modelHandler); ok && h.inferredStatus != 0 && strconv.Itoa(h.inferredStatus) == status {
-			h.inferredStatus = 0
 		}
 		r.Responses[status] = response.clone()
 	}

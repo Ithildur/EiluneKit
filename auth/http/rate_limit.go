@@ -3,6 +3,7 @@ package authhttp
 import (
 	stdhttp "net/http"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/Ithildur/EiluneKit/http/middleware"
@@ -25,6 +26,22 @@ type RateLimitOptions struct {
 	// 单独调用 LoginRateLimit 时，nil 使用默认顺序。
 	ClientIPHeaders []string
 	KeyFunc         httprate.KeyFunc
+}
+
+// WithClientIPDefaults returns a copy that inherits missing proxy and header settings.
+// A non-nil empty ClientIPHeaders disables forwarded headers.
+// WithClientIPDefaults 返回继承缺省代理和请求头配置的副本。
+// 非 nil 的空 ClientIPHeaders 禁用转发头。
+func (opts RateLimitOptions) WithClientIPDefaults(proxies []netip.Prefix, headers []string) *RateLimitOptions {
+	if len(opts.TrustedProxies) == 0 {
+		opts.TrustedProxies = proxies
+	}
+	if opts.ClientIPHeaders == nil {
+		opts.ClientIPHeaders = headers
+	}
+	opts.TrustedProxies = slices.Clone(opts.TrustedProxies)
+	opts.ClientIPHeaders = slices.Clone(opts.ClientIPHeaders)
+	return &opts
 }
 
 // DefaultRateLimitOptions returns the default login rate limit options.

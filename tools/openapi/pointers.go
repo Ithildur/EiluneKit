@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ type schemaExtender interface{ JSONSchemaExtend(*jsonschema.Schema) }
 // A schema alias describes the JSON value. A pointer to it can still encode as null.
 // Schema 别名描述 JSON 值，指向它的指针仍可编码为 null。
 func wireType(t reflect.Type) (reflect.Type, bool) {
+	var aliases []reflect.Type
 	nullable := false
 	for {
 		nullable = nullable || t.Kind() == reflect.Pointer
@@ -24,8 +26,16 @@ func wireType(t reflect.Type) (reflect.Type, bool) {
 		if !t.Implements(reflect.TypeFor[schemaAlias]()) {
 			return t, nullable
 		}
+		if slices.Contains(aliases, t) {
+			panic(fmt.Errorf("cyclic JSONSchemaAlias for %s", t))
+		}
+		aliases = append(aliases, t)
 		alias := reflect.Zero(t).Interface().(schemaAlias)
-		t = reflect.TypeOf(alias.JSONSchemaAlias())
+		next := reflect.TypeOf(alias.JSONSchemaAlias())
+		if next == nil {
+			panic(fmt.Errorf("JSONSchemaAlias for %s returned nil", t))
+		}
+		t = next
 	}
 }
 
