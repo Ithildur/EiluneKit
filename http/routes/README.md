@@ -201,6 +201,8 @@ api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
 
 Binding stops at the first failure and skips the endpoint. When query fields are present, the query string is parsed first. Parameters follow struct field order, then the body is checked for presence and media type before decoding under the configured size limit. Responses sent earlier by middleware or authentication bypass this callback.
 
+The handler checks business rules such as `id > 0` after binding succeeds. For an integer path parameter, `0` binds successfully. If the JSON body is malformed, the endpoint returns `400 invalid_json` by default (`400 bad_payload` in the example above). `MapBindingError` cannot change the order of checks. If the ID must be checked before reading the body, use a raw `Route.Handler` to control that order.
+
 ### HTTP request and response access
 
 Typed handlers can call `routes.HTTP(ctx)` directly. For example, an update can return 200 by default and switch to 201 when it creates an item.
