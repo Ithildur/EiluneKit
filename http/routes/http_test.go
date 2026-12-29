@@ -210,6 +210,7 @@ func TestTypedRequestCancellation(t *testing.T) {
 		{canceled, context.DeadlineExceeded, 500, "ERROR"},
 		{canceled, errors.Join(context.Canceled, context.DeadlineExceeded), 500, "ERROR"},
 		{canceled, errors.Join(context.Canceled, routes.Error(409, "conflict", "busy")), 409, "WARN"},
+		{canceled, errors.Join(context.Canceled, routes.JSONError(409, "busy")), 409, "WARN"},
 	} {
 		var logs bytes.Buffer
 		api := routes.NewBlueprint()

@@ -6,6 +6,10 @@
 
 #### Upgrading from v0.5.x
 
+- OpenAPI generation rejects fragment-only `$ref` values inside a custom schema with its own `$id`. The loader could otherwise resolve them against an unrelated global component. Use document-level components or inline the referenced schema.
+- OpenAPI compares same-named components using their JSON definitions. Different number spellings such as `1` and `1.0`, or an omitted field versus an explicit empty list such as `required: []`, now conflict. Emit the same definition or give the components distinct names.
+- OpenAPI now allows additional properties in inferred JSON requests that ignore unknown fields. Use `routes.DefaultStrictJSON(true)` to reject them. If a loose request and a closed response used the same explicit component name, generation fails until you give the two schemas distinct names such as `ItemInput` and `Item`. Regenerate clients for shared models and automatically disambiguated names.
+- Distinct local types with identical package paths and type names now require explicit names even when their schemas match. Set distinct names with `routes.SchemaOf` or reuse one type.
 - `routes.BlueprintLegacy`, `NewBlueprintLegacy` and the `routes.HandlerFunc` constraint have been removed. Use `routes.NewBlueprint()` with `func(context.Context, Req) (Resp, error)` and named `path` fields. For direct HTTP access, use `Blueprint.Add` with `Route.Handler` and read path values with `r.PathValue(name)`.
 - Replace `routes.Status` with `routes.SuccessStatus` for the default 2xx response. Use `routes.HTTP(ctx).SetStatus` for a per-request override, including 3xx–5xx responses. A custom route option must preserve the typed handler. Use `routes.Use` to wrap it with middleware. When upgrading from v0.5.0 or v0.5.1, also check the [v0.5.2 response changes](#v052---2026-12-23).
 - Replace `BindingFailure` and `BindingFailureKind` with `BindingError` and `BindingErrorKind`. Keep using `DefaultBindingErrorMapper` and `MapBindingError`. Compare `BindingError.Source` with `SourcePath`, `SourceQuery`, `SourceHeader` or `SourceBody`. The body source string changes from `"json"` to `"body"`. OpenAPI parameters still use `ParameterLocation`.
@@ -33,12 +37,19 @@
 
 ### Added
 
+- Use `routes.DefaultStrictJSON` and `routes.StrictJSON` to control unknown JSON fields on typed endpoints. Strict binding reports `InvalidJSON` through the existing binding error mapper.
+- Query and header parameters accept single pointers to supported scalars and UUIDs. An omitted optional parameter without a default stays nil. Each request owns its pointer values.
+- Return `routes.JSONError(status, body)` from a typed handler or binding error mapper to send a custom JSON error. Declare its schema separately with `routes.JSONResponse`.
 - Numeric parameters support independent, inclusive `min` and `max` bounds. `Parameter.Bounds()` returns the declared values and OpenAPI emits exact integer limits. Use `errors.Is(err, strconv.ErrRange)` on a `BindingError` to identify range errors.
 - `routes.HTTP(ctx)` returns an exported `*routes.HTTPState`. Set pending headers, cookies and a final status from 200 through 599. Dynamic 204, 205 and 304 discard the result. Declare additional JSON or empty responses explicitly.
 - `authhttp.RateLimitOptions.WithClientIPDefaults` copies login rate-limit settings and fills missing trusted proxies and client IP headers.
 
 ### Fixed
 
+- OpenAPI preserves local `$defs` and `$dynamicRef` values in custom schemas that declare their own `$id`.
+- OpenAPI preserves large integers in JSON schemas and leaves literal `$ref` fields in enum values, defaults, constants and examples unchanged.
+- OpenAPI distinguishes automatically named components from packages with the same directory name, including types nested in a single model. Explicit names take precedence.
+- OpenAPI describes JSON v2 fallback maps tagged `json:",embed"` through `additionalProperties` using the map value schema.
 - Changing a typed route's success status or binding mapper no longer reconfigures previously mounted handlers.
 - OpenAPI generation detects cyclic `JSONSchemaAlias` chains and reports the affected operation.
 - Password login and passkey ceremonies declare an explicit OpenAPI 429 response only when their built-in limiter is enabled.

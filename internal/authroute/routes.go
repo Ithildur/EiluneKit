@@ -118,6 +118,6 @@ func Misconfigured() error { return routes.Error(500, "auth_misconfigured", "aut
 // WriteError 在中间件中写入映射后的认证错误。
 func WriteError(w http.ResponseWriter, err error) {
 	if e, ok := errors.AsType[*httproute.Error](err); ok {
-		response.WriteJSONError(w, e.Status, e.Code, e.Message)
+		response.WriteJSON(w, e.Status, e.Body)
 	}
 }

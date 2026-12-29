@@ -48,9 +48,9 @@ func (e BindingError) Error() string {
 
 func (e BindingError) Unwrap() error { return e.Err }
 
-// BindingErrorMapper returns an [Error] to customize the response, or nil for
+// BindingErrorMapper returns [Error] or [JSONError] to customize the response, or nil for
 // the built-in response. Other errors produce a 500. The endpoint never runs.
-// BindingErrorMapper 返回 [Error] 自定义响应，返回 nil 保留内置响应，其他错误返回 500。
+// BindingErrorMapper 返回 [Error] 或 [JSONError] 自定义响应，返回 nil 保留内置响应，其他错误返回 500。
 // 绑定失败时不调用端点处理函数。
 type BindingErrorMapper func(*http.Request, BindingError) error
 

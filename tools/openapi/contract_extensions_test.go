@@ -4,16 +4,230 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/Ithildur/EiluneKit/http/routes"
 	"github.com/Ithildur/EiluneKit/tools/openapi"
+	orders "github.com/Ithildur/EiluneKit/tools/openapi/testdata/orders/api/id"
+	users "github.com/Ithildur/EiluneKit/tools/openapi/testdata/users/api/id"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/invopop/jsonschema"
 )
+
+type userAlias string
+
+func (userAlias) JSONSchemaAlias() any { return users.Result{} }
+
+type namedRefs struct {
+	Item users.Result `json:"item"`
+}
+
+func (namedRefs) JSONSchemaExtend(s *jsonschema.Schema) {
+	s.Properties.Set("proxy", &jsonschema.Schema{Ref: "#/$defs/type0"})
+	s.Properties.Set("default", &jsonschema.Schema{AnyOf: []*jsonschema.Schema{{Ref: "#/$defs/type0"}}})
+}
+
+func TestComponentNames(t *testing.T) {
+	type tree struct {
+		Users  []userAlias              `json:"users"`
+		Orders map[string]orders.Result `json:"orders"`
+		Next   *tree                    `json:"next,omitempty"`
+	}
+	route := routes.Route{Method: "GET", Path: "/tree", OperationID: "tree"}
+	routes.JSONResponse(200, "Tree", routes.SchemaOf[tree](""))(&route)
+	other := routes.Route{Method: "GET", Path: "/user", OperationID: "user"}
+	routes.JSONResponse(200, "User", routes.SchemaOf[users.Result](""))(&other)
+	generate := func(list []routes.Route) *openapi3.T {
+		t.Helper()
+		raw, err := openapi.Generate(list, openapi.Options{Title: "API", Version: "1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc, err := openapi3.NewLoader().LoadFromData(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	custom := routes.Route{Method: "GET", Path: "/custom", OperationID: "custom"}
+	routes.JSONResponse(200, "Container", routes.SchemaOf[namedRefs]("Container"))(&custom)
+	item := routes.Route{Method: "GET", Path: "/item", OperationID: "item"}
+	routes.JSONResponse(200, "Item", routes.SchemaOf[users.Result]("type0"))(&item)
+	refs := []routes.Route{custom, item}
+	for range 2 {
+		doc := generate(refs)
+		fields := doc.Components.Schemas["Container"].Value.Properties
+		if fields["proxy"].Ref != "#/components/schemas/type0" || fields["item"].Ref != fields["proxy"].Ref {
+			t.Errorf("unexpected explicit reference %s", fields["proxy"].Ref)
+		}
+		if fields["default"].Value.AnyOf[0].Ref != fields["proxy"].Ref {
+			t.Error("reference under a property named default was not rewritten")
+		}
+		slices.Reverse(refs)
+	}
+	list := []routes.Route{route, other}
+	for range 2 {
+		doc := generate(list)
+		s := doc.Paths.Value("/tree").Get.Responses.Status(200).Value.Content["application/json"].Schema
+		fields := s.Value.Properties
+		user := doc.Paths.Value("/user").Get.Responses.Status(200).Value.Content["application/json"].Schema
+		if user.Ref != "#/components/schemas/users.api.id.Result" || fields["users"].Value.Items.Ref != user.Ref ||
+			fields["orders"].Value.AdditionalProperties.Schema.Ref != "#/components/schemas/orders.api.id.Result" ||
+			fields["next"].Value.AnyOf[0].Ref != s.Ref {
+			t.Fatalf("incorrect nested references: %v", doc.Components.Schemas)
+		}
+		slices.Reverse(list)
+	}
+	routes.JSONResponse(200, "User", routes.SchemaOf[users.Result]("id.Result"))(&other)
+	doc := generate([]routes.Route{route, other})
+	if doc.Components.Schemas["id.Result"] == nil || doc.Components.Schemas["api.id.Result"] == nil {
+		t.Fatal("expected explicit name to take precedence")
+	}
+}
+
+type scopedLabels []string
+
+func (scopedLabels) JSONSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		ID:          "https://example.org/labels",
+		Type:        "array",
+		Definitions: jsonschema.Definitions{"Label": {Type: "string"}},
+		Items:       &jsonschema.Schema{DynamicRef: "#/$defs/Label"},
+	}
+}
+
+type localLabels []string
+
+func (localLabels) JSONSchema() *jsonschema.Schema {
+	s := scopedLabels{}.JSONSchema()
+	s.Items = &jsonschema.Schema{Ref: "#/$defs/Label"}
+	return s
+}
+
+func TestSchemaResourceScope(t *testing.T) {
+	route := routes.Route{Method: "GET", Path: "/labels", OperationID: "listLabels"}
+	routes.JSONResponse(200, "Labels", routes.SchemaOf[scopedLabels]("Labels"))(&route)
+	routes.JSONResponse(201, "Global label", routes.SchemaOf[int]("Label"))(&route)
+	opts := openapi.Options{Title: "API", Version: "1"}
+	raw, err := openapi.Generate([]routes.Route{route}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := openapi3.NewLoader().LoadFromData(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := doc.Components.Schemas["Labels"].Value
+	if labels.SchemaID != "https://example.org/labels" || labels.Items.Value.DynamicRef != "#/$defs/Label" ||
+		!labels.Defs["Label"].Value.Type.Is("string") || !doc.Components.Schemas["Label"].Value.Type.Is("integer") {
+		t.Fatalf("lost local schema scope: %s", raw)
+	}
+
+	routes.JSONResponse(200, "Labels", routes.SchemaOf[localLabels]("Labels"))(&route)
+	_, err = openapi.Generate([]routes.Route{route}, opts)
+	if err == nil || !strings.Contains(err.Error(), `local $ref "#/$defs/Label"`) ||
+		!strings.Contains(err.Error(), "https://example.org/labels") || !strings.Contains(err.Error(), "listLabels") {
+		t.Fatalf("expected a scoped reference error, got %v", err)
+	}
+}
+
+type reading struct {
+	Offset float64 `json:"offset"`
+}
+
+func (reading) JSONSchemaExtend(s *jsonschema.Schema) {
+	offset, _ := s.Properties.Get("offset")
+	offset.Default = 0.0
+	if s.AdditionalProperties != nil {
+		offset.Default = math.Copysign(0, -1)
+	}
+	s.AdditionalProperties = nil
+}
+
+type recordID struct {
+	ID uint64 `json:"id"`
+}
+
+func (recordID) JSONSchemaExtend(s *jsonschema.Schema) {
+	field, _ := s.Properties.Get("id")
+	id := uint64(1 << 53)
+	if s.AdditionalProperties != nil {
+		id++
+	}
+	field.Enum = []any{id}
+	s.AdditionalProperties = nil
+}
+
+type literalRef struct {
+	Ref string `json:"$ref"`
+}
+
+func (literalRef) JSONSchemaExtend(s *jsonschema.Schema) {
+	ref := "#/$defs/X"
+	if s.AdditionalProperties != nil {
+		ref = "#/components/schemas/X"
+	}
+	s.Enum = []any{literalRef{Ref: ref}}
+	s.Examples = []any{literalRef{Ref: "#/$defs/example"}}
+	s.AdditionalProperties = nil
+}
+
+func TestComponentConflicts(t *testing.T) {
+	t.Run("signed zero", testComponentConflict[reading])
+	t.Run("large integers", testComponentConflict[recordID])
+	t.Run("literal reference", testComponentConflict[literalRef])
+}
+
+func testComponentConflict[T any](t *testing.T) {
+	api := routes.NewBlueprint()
+	model := routes.SchemaOf[T]("Payload")
+	api.Post("/in", "", func(context.Context, T) (struct{}, error) {
+		return struct{}{}, nil
+	}, routes.OperationID("store"), routes.JSONBody(model, true))
+	api.Get("/out", "", func(context.Context, struct{}) (T, error) {
+		var out T
+		return out, nil
+	}, routes.OperationID("get"), routes.JSONResponse(200, "OK", model))
+
+	list := api.Routes()
+	for range 2 {
+		_, err := openapi.Generate(list, openapi.Options{Title: "API", Version: "1"})
+		if err == nil || !strings.Contains(err.Error(), `schema component "Payload" has conflicting definitions`) {
+			t.Fatalf("expected a conflict with %s first, got %v", list[0].Path, err)
+		}
+		slices.Reverse(list)
+	}
+}
+
+type counter uint64
+
+func (counter) JSONSchemaExtend(s *jsonschema.Schema) {
+	s.Maximum = "18446744073709551615"
+	s.Default = uint64(math.MaxUint64)
+}
+
+func TestSchemaValues(t *testing.T) {
+	route := routes.Route{Method: "GET", Path: "/", OperationID: "values"}
+	routes.JSONResponse(200, "ID", routes.SchemaOf[recordID]("ID"))(&route)
+	routes.JSONResponse(201, "Count", routes.SchemaOf[counter](""))(&route)
+	routes.JSONResponse(202, "Count", routes.SchemaOf[counter]("Count"))(&route)
+	routes.JSONResponse(203, "Reference", routes.SchemaOf[literalRef]("Literal"))(&route)
+	raw, err := openapi.Generate([]routes.Route{route}, openapi.Options{Title: "API", Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte("9007199254740993")) || bytes.Count(raw, []byte("18446744073709551615")) != 4 {
+		t.Fatalf("lost precision in component or inline schema: %s", raw)
+	}
+	if !bytes.Contains(raw, []byte(`"#/$defs/example"`)) {
+		t.Fatalf("rewrote a literal $ref in an example: %s", raw)
+	}
+}
 
 type cyclicAlias string
 

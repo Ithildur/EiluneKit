@@ -19,15 +19,27 @@ import (
 // Error 返回可将 code 和 message 发送给客户端的强类型端点错误。
 // 使用 %w 包装后仍保留原响应。状态码超出 400–599 时按内部错误处理。
 func Error(status int, code, message string) error {
+	return httpError(status, message, response.ErrorResponse{Code: code, Message: message})
+}
+
+// JSONError returns an explicit 400–599 response with a public JSON body.
+// Wrapping with %w preserves the response. Invalid statuses and encoding failures produce a 500.
+// JSONError 返回带公开 JSON 响应体的 400–599 错误。使用 %w 包装仍保留响应。
+// 状态码无效或编码失败时返回 500。
+func JSONError(status int, body any) error {
+	return httpError(status, http.StatusText(status), body)
+}
+
+func httpError(status int, message string, body any) error {
 	if status < 400 || status > 599 {
 		return fmt.Errorf("routes: invalid HTTP error status %d", status)
 	}
-	return &httproute.Error{Status: status, Code: code, Message: message}
+	return &httproute.Error{Status: status, Message: message, Body: body}
 }
 
 func writeHandlerError(w http.ResponseWriter, err error) {
 	if e, ok := errors.AsType[*httproute.Error](err); ok {
-		response.WriteJSONError(w, e.Status, e.Code, e.Message)
+		response.WriteJSON(w, e.Status, e.Body)
 		return
 	}
 	response.WriteJSONError(w, http.StatusInternalServerError, "internal_error", "internal server error")
@@ -72,11 +84,14 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 	}
 	route.addErrorResponses(&input)
 	handler := typedHandler{paths: input.paths, responseType: result, status: http.StatusOK}
+	if input.bodyPtrType != nil && !httproute.HasJSONDecoder(reflect.Zero(input.bodyPtrType).Interface()) {
+		handler.bodyType = input.bodyPtrType.Elem()
+	}
 	if result == reflect.TypeFor[struct{}]() {
 		handler.status = http.StatusNoContent
 	}
 	handler.serve = func(w http.ResponseWriter, r *http.Request, cfg typedOptions) error {
-		req, failure := input.bind(r, defaults)
+		req, failure := input.bind(r, defaults, cfg)
 		if failure != nil {
 			if httproute.RequestCanceled(r.Context(), failure.Err) {
 				return nil
@@ -221,11 +236,13 @@ type typedHandler struct {
 	typedOptions
 	paths        []string
 	serve        func(http.ResponseWriter, *http.Request, typedOptions) error
+	bodyType     reflect.Type
 	responseType reflect.Type
 }
 
 type typedOptions struct {
 	status          int
+	strictJSON      *bool
 	mapBindingError BindingErrorMapper
 }
 

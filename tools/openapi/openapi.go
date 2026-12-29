@@ -4,18 +4,18 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"mime"
 	"net/http"
-	pathpkg "path"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 	"uuid"
 
+	"github.com/Ithildur/EiluneKit/http/decoder"
 	"github.com/Ithildur/EiluneKit/http/routes"
 	"github.com/Ithildur/EiluneKit/internal/httproute"
 	"github.com/Ithildur/EiluneKit/internal/routepath"
@@ -62,7 +62,7 @@ func Generate(routeList []routes.Route, opts Options) ([]byte, error) {
 		resolved[i].Responses = responses
 	}
 	b := newBuilder(resolved)
-	if err := b.collectSchemaNames(); err != nil {
+	if err := b.prepareSchemas(); err != nil {
 		return nil, err
 	}
 	doc, err := b.build(opts)
@@ -88,10 +88,10 @@ func Generate(routeList []routes.Route, opts Options) ([]byte, error) {
 type builder struct {
 	routes          []routes.Route
 	doc             *openapi3.T
-	componentNames  map[reflect.Type]string
-	componentTypes  map[string]reflect.Type
-	schemaCache     map[routes.SchemaRef]*openapi3.SchemaRef
-	componentJSON   map[string]string
+	schemas         map[string]any
+	schemaCache     map[schemaKey]*openapi3.SchemaRef
+	names           schemaNames
+	looseMedia      [][]string
 	securitySchemes map[string]routes.SecurityScheme
 	operationIDs    map[string]struct{}
 }
@@ -99,12 +99,12 @@ type builder struct {
 func newBuilder(routeList []routes.Route) *builder {
 	return &builder{
 		routes:          routeList,
-		componentNames:  make(map[reflect.Type]string),
-		componentTypes:  make(map[string]reflect.Type),
-		schemaCache:     make(map[routes.SchemaRef]*openapi3.SchemaRef),
-		componentJSON:   make(map[string]string),
+		names:           make(schemaNames),
+		looseMedia:      make([][]string, len(routeList)),
+		schemas:         make(map[string]any),
+		schemaCache:     make(map[schemaKey]*openapi3.SchemaRef),
 		securitySchemes: make(map[string]routes.SecurityScheme),
-		operationIDs:    make(map[string]struct{}),
+		operationIDs:    make(map[string]struct{}, len(routeList)),
 	}
 }
 
@@ -116,9 +116,8 @@ func (b *builder) build(opts Options) (*openapi3.T, error) {
 			Version:     opts.Version,
 			Description: opts.Description,
 		},
-		Paths: openapi3.NewPaths(),
+		Paths: openapi3.NewPathsWithCapacity(len(b.routes)),
 		Components: &openapi3.Components{
-			Schemas:         make(openapi3.Schemas),
 			SecuritySchemes: make(openapi3.SecuritySchemes),
 		},
 		JSONSchemaDialect: jsonschema.Version,
@@ -129,7 +128,11 @@ func (b *builder) build(opts Options) (*openapi3.T, error) {
 			return nil, err
 		}
 	}
-	if len(b.doc.Components.Schemas) == 0 && len(b.doc.Components.SecuritySchemes) == 0 {
+	// Emit the original numbers. The loader's float64 fields are only used for validation.
+	// 保留原始数字，加载器的 float64 字段仅用于校验。
+	if len(b.schemas) != 0 {
+		b.doc.Components.Extensions = map[string]any{"schemas": b.schemas}
+	} else if len(b.doc.Components.SecuritySchemes) == 0 {
 		b.doc.Components = nil
 	}
 	return b.doc, nil
@@ -191,11 +194,7 @@ func (b *builder) addRoute(index int, route routes.Route) error {
 		operation.Security = &security
 	}
 
-	if pathItem == nil {
-		pathItem = &openapi3.PathItem{}
-		b.doc.Paths.Set(path, pathItem)
-	}
-	pathItem.SetOperation(method, operation)
+	b.doc.AddOperation(path, method, operation)
 	return nil
 }
 
@@ -262,7 +261,7 @@ func (b *builder) buildParameters(index int, route routes.Route, pathNames map[s
 }
 
 func (b *builder) parameterSchema(param routes.Parameter) (*openapi3.SchemaRef, error) {
-	schema, err := b.schema(param.Schema)
+	schema, err := b.schema(schemaKey{SchemaRef: param.Schema})
 	min, max := param.Bounds()
 	if err != nil || min == nil && max == nil {
 		return schema, err
@@ -271,7 +270,7 @@ func (b *builder) parameterSchema(param routes.Parameter) (*openapi3.SchemaRef, 
 	// 边界只作用于当前参数。Schema.Min 和 Max 会把大整数舍入到 float64。
 	s := &openapi3.Schema{Extensions: make(map[string]any)}
 	if schema.Ref == "" {
-		s.Type = schema.Value.Type
+		maps.Copy(s.Extensions, schema.Value.Extensions)
 	} else {
 		s.AllOf = openapi3.SchemaRefs{schema}
 	}
@@ -291,7 +290,7 @@ func (b *builder) buildRequestBody(index int, route routes.Route) (*openapi3.Req
 	if len(route.RequestBody.Content) == 0 {
 		return nil, routeError(index, route, fmt.Errorf("request body content is required"))
 	}
-	content, err := b.buildContent(route.RequestBody.Content)
+	content, err := b.buildContent(route.RequestBody.Content, b.looseMedia[index])
 	if err != nil {
 		return nil, routeError(index, route, fmt.Errorf("request body: %w", err))
 	}
@@ -306,7 +305,7 @@ func (b *builder) buildResponses(index int, route routes.Route) (*openapi3.Respo
 	if len(route.Responses) == 0 {
 		return nil, routeError(index, route, fmt.Errorf("at least one response is required"))
 	}
-	responses := openapi3.NewResponses()
+	responses := openapi3.NewResponsesWithCapacity(len(route.Responses))
 	for _, status := range slices.Sorted(maps.Keys(route.Responses)) {
 		if !responseStatusPattern.MatchString(status) {
 			return nil, routeError(index, route, fmt.Errorf("invalid response status %q", status))
@@ -318,7 +317,7 @@ func (b *builder) buildResponses(index int, route routes.Route) (*openapi3.Respo
 		if strings.TrimSpace(response.Description) == "" {
 			return nil, routeError(index, route, fmt.Errorf("response %s description is required", status))
 		}
-		content, err := b.buildContent(response.Content)
+		content, err := b.buildContent(response.Content, nil)
 		if err != nil {
 			return nil, routeError(index, route, fmt.Errorf("response %s: %w", status, err))
 		}
@@ -354,7 +353,7 @@ func (b *builder) buildHeaders(headers map[string]routes.Header) (openapi3.Heade
 		}
 		seen[key] = true
 		header := headers[name]
-		schema, err := b.schema(header.Schema)
+		schema, err := b.schema(schemaKey{SchemaRef: header.Schema})
 		if err != nil {
 			return nil, fmt.Errorf("response header %q schema: %w", name, err)
 		}
@@ -367,7 +366,7 @@ func (b *builder) buildHeaders(headers map[string]routes.Header) (openapi3.Heade
 	return out, nil
 }
 
-func (b *builder) buildContent(content routes.Content) (openapi3.Content, error) {
+func (b *builder) buildContent(content routes.Content, loose []string) (openapi3.Content, error) {
 	if len(content) == 0 {
 		return nil, nil
 	}
@@ -376,7 +375,7 @@ func (b *builder) buildContent(content routes.Content) (openapi3.Content, error)
 		if err := validateMediaType(mediaType); err != nil {
 			return nil, err
 		}
-		schema, err := b.schema(content[mediaType])
+		schema, err := b.schema(schemaKey{content[mediaType], slices.Contains(loose, mediaType)})
 		if err != nil {
 			return nil, fmt.Errorf("media type %q schema: %w", mediaType, err)
 		}
@@ -400,17 +399,12 @@ func validateMediaType(value string) error {
 }
 
 func (b *builder) addSecurityScheme(index int, route routes.Route, scheme routes.SecurityScheme) error {
+	existing, exists := b.securitySchemes[scheme.Name]
+	if exists && existing == scheme {
+		return nil
+	}
 	if err := openapi3.ValidateIdentifier(scheme.Name); err != nil {
 		return routeError(index, route, fmt.Errorf("invalid security scheme name %q: %w", scheme.Name, err))
-	}
-	if err := validateSecurityScheme(scheme); err != nil {
-		return routeError(index, route, fmt.Errorf("security scheme %q: %w", scheme.Name, err))
-	}
-	if existing, exists := b.securitySchemes[scheme.Name]; exists {
-		if existing != scheme {
-			return routeError(index, route, fmt.Errorf("security scheme %q has conflicting definitions", scheme.Name))
-		}
-		return nil
 	}
 	value := &openapi3.SecurityScheme{
 		Type:         string(scheme.Type),
@@ -419,48 +413,34 @@ func (b *builder) addSecurityScheme(index int, route routes.Route, scheme routes
 		Name:         scheme.ParameterName,
 		In:           string(scheme.In),
 	}
+	if err := validateSecurityScheme(value); err != nil {
+		return routeError(index, route, fmt.Errorf("security scheme %q: %w", scheme.Name, err))
+	}
+	if exists {
+		return routeError(index, route, fmt.Errorf("security scheme %q has conflicting definitions", scheme.Name))
+	}
 	b.securitySchemes[scheme.Name] = scheme
 	b.doc.Components.SecuritySchemes[scheme.Name] = &openapi3.SecuritySchemeRef{Value: value}
 	return nil
 }
 
-func validateSecurityScheme(scheme routes.SecurityScheme) error {
-	switch scheme.Type {
+func validateSecurityScheme(scheme *openapi3.SecurityScheme) error {
+	switch routes.SecuritySchemeType(scheme.Type) {
 	case routes.SecurityHTTP:
-		if strings.TrimSpace(scheme.Scheme) == "" {
-			return fmt.Errorf("HTTP scheme is required")
-		}
-		if strings.TrimSpace(scheme.Scheme) != scheme.Scheme {
-			return fmt.Errorf("HTTP scheme contains surrounding whitespace")
-		}
 		if strings.TrimSpace(scheme.BearerFormat) != scheme.BearerFormat {
 			return fmt.Errorf("bearer format contains surrounding whitespace")
 		}
-		if scheme.BearerFormat != "" && !strings.EqualFold(scheme.Scheme, "bearer") {
-			return fmt.Errorf("bearer format requires the bearer HTTP scheme")
-		}
-		if scheme.ParameterName != "" || scheme.In != "" {
-			return fmt.Errorf("HTTP scheme must not declare an API-key parameter")
-		}
 	case routes.SecurityAPIKey:
-		if strings.TrimSpace(scheme.ParameterName) == "" {
-			return fmt.Errorf("API-key parameter name is required")
-		}
-		if strings.TrimSpace(scheme.ParameterName) != scheme.ParameterName {
+		if strings.TrimSpace(scheme.Name) != scheme.Name {
 			return fmt.Errorf("API-key parameter name contains surrounding whitespace")
 		}
-		switch scheme.In {
-		case routes.ParameterHeader, routes.ParameterQuery, routes.ParameterCookie:
-		default:
-			return fmt.Errorf("API-key location must be header, query, or cookie")
-		}
-		if scheme.Scheme != "" || scheme.BearerFormat != "" {
+		if scheme.Scheme != "" {
 			return fmt.Errorf("API-key scheme must not declare HTTP scheme fields")
 		}
 	default:
 		return fmt.Errorf("unsupported type %q", scheme.Type)
 	}
-	return nil
+	return scheme.Validate(context.Background())
 }
 
 func (b *builder) buildSecurity(index int, route routes.Route) (openapi3.SecurityRequirements, error) {
@@ -566,89 +546,65 @@ func routeError(index int, route routes.Route, err error) error {
 	return fmt.Errorf("openapi: route[%d] %s %s operationId=%q: %w", index, method, path, route.OperationID, err)
 }
 
-func (b *builder) collectSchemaNames() error {
-	for i, route := range b.routes {
-		for _, schema := range routeSchemas(route) {
-			if schema.Type == nil {
-				return routeError(i, route, fmt.Errorf("schema type is required"))
-			}
-			if schema.Name == "" {
-				continue
-			}
-			if strings.TrimSpace(schema.Name) != schema.Name {
-				return routeError(i, route, fmt.Errorf("schema name %q contains surrounding whitespace", schema.Name))
-			}
-			if err := openapi3.ValidateIdentifier(schema.Name); err != nil {
-				return routeError(i, route, fmt.Errorf("invalid schema name %q: %w", schema.Name, err))
-			}
-			typeOf := indirectType(schema.Type)
-			if existing, ok := b.componentNames[typeOf]; ok && existing != schema.Name {
-				return routeError(i, route, fmt.Errorf("type %s uses both schema names %q and %q", typeOf, existing, schema.Name))
-			}
-			b.componentNames[typeOf] = schema.Name
-		}
-	}
-	return nil
+type schemaKey struct {
+	routes.SchemaRef
+	loose bool
 }
 
-func routeSchemas(route routes.Route) []routes.SchemaRef {
-	count := len(route.Parameters)
-	if route.RequestBody != nil {
-		count += len(route.RequestBody.Content)
-	}
-	for _, response := range route.Responses {
-		count += len(response.Content) + len(response.Headers)
-	}
-	out := make([]routes.SchemaRef, 0, count)
+func (b *builder) appendRouteSchemas(out []schemaKey, index int) []schemaKey {
+	route := b.routes[index]
 	for _, param := range route.Parameters {
-		out = append(out, param.Schema)
+		out = append(out, schemaKey{SchemaRef: param.Schema})
 	}
 	if route.RequestBody != nil {
+		h, typed := route.Handler.(interface{ AllowsUnknownJSONFields(reflect.Type) bool })
 		for _, mediaType := range slices.Sorted(maps.Keys(route.RequestBody.Content)) {
-			out = append(out, route.RequestBody.Content[mediaType])
+			ref := route.RequestBody.Content[mediaType]
+			loose := typed && h.AllowsUnknownJSONFields(ref.Type) && decoder.IsJSON(mediaType)
+			if loose {
+				b.looseMedia[index] = append(b.looseMedia[index], mediaType)
+			}
+			out = append(out, schemaKey{ref, loose})
 		}
 	}
 	for _, status := range slices.Sorted(maps.Keys(route.Responses)) {
 		response := route.Responses[status]
 		for _, name := range slices.Sorted(maps.Keys(response.Headers)) {
-			out = append(out, response.Headers[name].Schema)
+			out = append(out, schemaKey{SchemaRef: response.Headers[name].Schema})
 		}
 		for _, mediaType := range slices.Sorted(maps.Keys(response.Content)) {
-			out = append(out, response.Content[mediaType])
+			out = append(out, schemaKey{SchemaRef: response.Content[mediaType]})
 		}
 	}
 	return out
 }
 
-func (b *builder) schema(ref routes.SchemaRef) (*openapi3.SchemaRef, error) {
+func (b *builder) schema(ref schemaKey) (*openapi3.SchemaRef, error) {
 	if cached := b.schemaCache[ref]; cached != nil {
 		return cached, nil
 	}
-
 	reflected, nullable, err := b.reflectSchema(ref)
 	if err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(reflected)
+	data, err := reflected.MarshalJSON()
 	if err != nil {
 		return nil, fmt.Errorf("encode reflected schema for %s: %w", ref.Type, err)
 	}
 	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := json.Unmarshal(data, &raw, schemaNumbers); err != nil {
 		return nil, fmt.Errorf("decode reflected schema for %s: %w", ref.Type, err)
 	}
-	rewriteRefs(raw)
+	if err := rewriteRefs(raw, ""); err != nil {
+		return nil, err
+	}
 
-	if object, ok := raw.(map[string]any); ok {
-		if defs, ok := object["$defs"].(map[string]any); ok {
-			for _, name := range slices.Sorted(maps.Keys(defs)) {
-				component, err := decodeSchemaRef(defs[name])
-				if err != nil {
-					return nil, fmt.Errorf("decode schema component %q: %w", name, err)
-				}
-				if err := b.addSchemaComponent(name, component); err != nil {
-					return nil, err
-				}
+	object, _ := raw.(map[string]any)
+	if id, _ := object["$id"].(string); id == "" {
+		defs, _ := object["$defs"].(map[string]any)
+		for _, name := range slices.Sorted(maps.Keys(defs)) {
+			if err := b.addSchemaComponent(name, defs[name]); err != nil {
+				return nil, err
 			}
 		}
 		delete(object, "$defs")
@@ -656,18 +612,20 @@ func (b *builder) schema(ref routes.SchemaRef) (*openapi3.SchemaRef, error) {
 		delete(object, "$id")
 	}
 
-	schema, err := decodeSchemaRef(raw)
-	if err != nil {
-		return nil, fmt.Errorf("decode schema for %s: %w", ref.Type, err)
-	}
-	if ref.Name != "" {
-		target := "#/components/schemas/" + ref.Name
-		if schema.Ref != target {
-			if err := b.addSchemaComponent(ref.Name, schema); err != nil {
-				return nil, err
-			}
-			schema = &openapi3.SchemaRef{Ref: target}
+	var schema *openapi3.SchemaRef
+	link, _ := object["$ref"].(string)
+	if target := "#/components/schemas/" + ref.Name; ref.Name != "" && link != target {
+		if err := b.addSchemaComponent(ref.Name, raw); err != nil {
+			return nil, err
 		}
+		schema = &openapi3.SchemaRef{Ref: target}
+	} else if link != "" {
+		delete(object, "$ref")
+		schema = &openapi3.SchemaRef{Ref: link, Extensions: object}
+	} else if always, ok := raw.(bool); ok {
+		schema = &openapi3.SchemaRef{Value: &openapi3.Schema{Always: &always}}
+	} else {
+		schema = &openapi3.SchemaRef{Value: &openapi3.Schema{Extensions: object}}
 	}
 	if nullable {
 		null := &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}}
@@ -677,35 +635,48 @@ func (b *builder) schema(ref routes.SchemaRef) (*openapi3.SchemaRef, error) {
 	return schema, nil
 }
 
-func (b *builder) reflectSchema(ref routes.SchemaRef) (schema *jsonschema.Schema, nullable bool, err error) {
+func (b *builder) reflectSchema(ref schemaKey) (schema *jsonschema.Schema, nullable bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("reflect type %s: %v", ref.Type, recovered)
 		}
 	}()
 	wire, nullable := wireType(ref.Type)
-	if ref.Name != "" {
-		if existing := b.componentTypes[ref.Name]; existing != nil && existing != wire {
-			return nil, false, fmt.Errorf("schema component %q refers to both %s and %s", ref.Name, existing, wire)
-		}
-		b.componentTypes[ref.Name] = wire
-	}
 	defs := make(jsonschema.Definitions)
-	r := jsonschema.Reflector{Anonymous: true, Namer: b.schemaName, Mapper: b.schemaMapper(defs)}
+	name := func(t reflect.Type) string { return b.names.name(t, ref.loose) }
+	r := jsonschema.Reflector{Anonymous: true, Namer: name, Mapper: schemaMapper(defs, name), AllowAdditionalProperties: ref.loose}
+	if ref.loose {
+		// A custom decoder owns its whole subtree, even when a sibling uses the same model.
+		// 自定义解码器接管整个子树，即使相邻字段使用了同一模型。
+		r.Lookup = func(t reflect.Type) jsonschema.ID {
+			if err != nil || !hasDecoder(t) {
+				return ""
+			}
+			var closed *openapi3.SchemaRef
+			closed, err = b.schema(schemaKey{Type: t})
+			if err != nil {
+				return ""
+			}
+			return jsonschema.ID(closed.Ref)
+		}
+	}
 	schema = r.ReflectFromType(wire)
+	if err != nil {
+		return nil, false, err
+	}
 	for name, def := range defs {
 		if schema.Definitions[name] != nil {
 			return nil, false, fmt.Errorf("schema component %q has conflicting definitions", name)
 		}
 		schema.Definitions[name] = def
 	}
-	applyPointerTypes(wire, schema)
+	applyJSONFields(wire, schema)
 	return schema, nullable, nil
 }
 
 // The reflector inlines mapped types, bypassing named definitions and schema hooks.
 // 反射器会内联映射结果，跳过具名定义和自定义 schema 方法。
-func (b *builder) schemaMapper(defs jsonschema.Definitions) func(reflect.Type) *jsonschema.Schema {
+func schemaMapper(defs jsonschema.Definitions, nameOf func(reflect.Type) string) func(reflect.Type) *jsonschema.Schema {
 	return func(t reflect.Type) *jsonschema.Schema {
 		if t == reflect.TypeFor[uuid.UUID]() {
 			return &jsonschema.Schema{Type: "string", Format: "uuid"}
@@ -717,7 +688,7 @@ func (b *builder) schemaMapper(defs jsonschema.Definitions) func(reflect.Type) *
 		if t.Implements(reflect.TypeFor[schemaProvider]()) || httproute.HasJSONEncoder(ptr) || httproute.HasJSONDecoder(ptr) {
 			return nil
 		}
-		name := b.schemaName(t)
+		name := nameOf(t)
 		if defs[name] == nil {
 			s := &jsonschema.Schema{Type: "string", ContentEncoding: "base64"}
 			if name == "" {
@@ -732,41 +703,27 @@ func (b *builder) schemaMapper(defs jsonschema.Definitions) func(reflect.Type) *
 	}
 }
 
-func (b *builder) addSchemaComponent(name string, schema *openapi3.SchemaRef) error {
-	if err := openapi3.ValidateIdentifier(name); err != nil {
-		return fmt.Errorf("invalid generated schema component name %q: %w", name, err)
+// Keep number tokens intact, including large integers and signed zero.
+// 保留数字原文，包括大整数和带符号的零。
+var schemaNumbers = json.WithUnmarshalers(json.UnmarshalFromFunc(func(dec *jsontext.Decoder, value *any) error {
+	if dec.PeekKind() == '0' {
+		*value = jsontext.Value(nil)
 	}
-	data, err := json.Marshal(schema, json.Deterministic(true))
-	if err != nil {
-		return fmt.Errorf("encode schema component %q: %w", name, err)
-	}
-	encoded := string(data)
-	if existing, ok := b.componentJSON[name]; ok {
-		if existing != encoded {
-			return fmt.Errorf("schema component %q has conflicting definitions", name)
+	return errors.ErrUnsupported
+}))
+
+func (b *builder) addSchemaComponent(name string, raw any) error {
+	if existing, ok := b.schemas[name]; ok {
+		if !reflect.DeepEqual(existing, raw) {
+			return fmt.Errorf("schema component %q has conflicting definitions, use distinct names for different schemas (including loose requests and closed responses)", name)
 		}
 		return nil
 	}
-	b.componentJSON[name] = encoded
-	b.doc.Components.Schemas[name] = schema
+	if err := openapi3.ValidateIdentifier(name); err != nil {
+		return fmt.Errorf("invalid generated schema component name %q: %w", name, err)
+	}
+	b.schemas[name] = raw
 	return nil
-}
-
-func (b *builder) schemaName(typeOf reflect.Type) string {
-	// The reflector asks for a name before following a nested alias.
-	// 反射器在展开嵌套别名前先查询名称。
-	typeOf, _ = wireType(typeOf)
-	if name := b.componentNames[typeOf]; name != "" {
-		return name
-	}
-	name := typeOf.Name()
-	if name == "" {
-		return ""
-	}
-	if pkg := pathpkg.Base(typeOf.PkgPath()); pkg != "." {
-		name = pkg + "." + name
-	}
-	return sanitizeComponentName(name)
 }
 
 func indirectType(typeOf reflect.Type) reflect.Type {
@@ -776,41 +733,48 @@ func indirectType(typeOf reflect.Type) reflect.Type {
 	return typeOf
 }
 
-func sanitizeComponentName(name string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '_' || r == '-' {
-			return r
-		}
-		return '_'
-	}, name)
-}
-
-func rewriteRefs(node any) {
-	switch value := node.(type) {
-	case map[string]any:
-		if ref, ok := value["$ref"].(string); ok {
-			if name, found := strings.CutPrefix(ref, "#/$defs/"); found {
-				value["$ref"] = "#/components/schemas/" + name
+// Only the reflector's outer definitions move to components. An embedded $id
+// establishes a separate resource, but the loader resolves local $refs against the document.
+// 只有反射结果最外层的定义移入组件。嵌入的 $id 定义独立资源，
+// 但加载器会按整份文档解析局部 $ref。
+func rewriteRefs(node any, resource string) error {
+	schema, _ := node.(map[string]any)
+	if id, _ := schema["$id"].(string); id != "" {
+		resource = id
+	}
+	for key, value := range schema {
+		switch key {
+		case "$ref", "$dynamicRef":
+			ref, _ := value.(string)
+			if resource != "" {
+				if key == "$ref" && strings.HasPrefix(ref, "#") {
+					return fmt.Errorf("local $ref %q is unsupported in schema resource %q", ref, resource)
+				}
+				continue
+			}
+			if name, ok := strings.CutPrefix(ref, "#/$defs/"); ok {
+				schema[key] = "#/components/schemas/" + name
+			}
+		case "$defs", "properties", "patternProperties", "dependentSchemas":
+			fields, _ := value.(map[string]any)
+			for _, field := range fields {
+				if err := rewriteRefs(field, resource); err != nil {
+					return err
+				}
+			}
+		case "allOf", "anyOf", "oneOf", "prefixItems":
+			items, _ := value.([]any)
+			for _, item := range items {
+				if err := rewriteRefs(item, resource); err != nil {
+					return err
+				}
+			}
+		case "not", "if", "then", "else", "items", "contains", "additionalProperties",
+			"propertyNames", "unevaluatedItems", "unevaluatedProperties", "contentSchema":
+			if err := rewriteRefs(value, resource); err != nil {
+				return err
 			}
 		}
-		for _, child := range value {
-			rewriteRefs(child)
-		}
-	case []any:
-		for _, child := range value {
-			rewriteRefs(child)
-		}
 	}
-}
-
-func decodeSchemaRef(raw any) (*openapi3.SchemaRef, error) {
-	data, err := json.Marshal(raw)
-	if err != nil {
-		return nil, err
-	}
-	var schema openapi3.SchemaRef
-	if err := json.Unmarshal(data, &schema); err != nil {
-		return nil, err
-	}
-	return &schema, nil
+	return nil
 }

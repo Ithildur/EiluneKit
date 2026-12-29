@@ -10,6 +10,35 @@ import (
 	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
+// DefaultStrictJSON sets the unknown-field policy for typed routes without one.
+// By default, JSON binding ignores unknown fields.
+// DefaultStrictJSON 为未指定策略的强类型路由设置未知字段处理方式。默认忽略未知字段。
+func DefaultStrictJSON(enabled bool) BlueprintOption {
+	return func(c *routeDefaults) { c.strictJSON = &enabled }
+}
+
+// StrictJSON overrides the Blueprint policy for one typed route.
+// When enabled, unknown JSON fields cause [InvalidJSON]. It panics for raw handlers.
+// StrictJSON 覆盖单个强类型路由的蓝图策略。启用后未知字段导致 [InvalidJSON]。
+// 用于原生 HTTP 处理函数时 panic。
+func StrictJSON(enabled bool) RouteOption {
+	return func(r *Route) {
+		h := r.typed()
+		h.strictJSON = &enabled
+		r.Handler = h
+	}
+}
+
+func (h typedOptions) rejectUnknown() bool {
+	return h.strictJSON != nil && *h.strictJSON
+}
+
+// OpenAPI follows the binder only for its own body type.
+// OpenAPI 仅对绑定器实际解码的请求体类型使用绑定策略。
+func (h typedHandler) AllowsUnknownJSONFields(t reflect.Type) bool {
+	return h.bodyType != nil && h.bodyType == t && !h.rejectUnknown()
+}
+
 func (b *binder) compileBody(req reflect.Value, fields []reflect.StructField) (reflect.Type, error) {
 	body := req.Type()
 	if len(b.params) != 0 {

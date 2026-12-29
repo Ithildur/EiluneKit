@@ -12,7 +12,7 @@ import (
 // Error 表示处理函数显式返回的 HTTP 错误响应。
 type Error struct {
 	Status  int
-	Code    string
+	Body    any
 	Message string
 }
 

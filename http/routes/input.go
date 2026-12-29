@@ -28,6 +28,7 @@ type parameterBinding struct {
 	source   BindingSource
 	name     string
 	required bool
+	pointer  bool
 	bits     int
 	bounds   *parameterBounds
 }
@@ -156,10 +157,15 @@ var scalarTypes = map[reflect.Kind]reflect.Type{
 
 func compileParameter(field reflect.StructField, param *Parameter) (parameterBinding, error) {
 	f := parameterBinding{index: field.Index[0], source: BindingSource(param.In), name: param.Name, required: param.Required}
-	t := scalarTypes[field.Type.Kind()]
+	typ := field.Type
+	if typ.Kind() == reflect.Pointer && param.In != ParameterPath {
+		f.pointer = true
+		typ = typ.Elem()
+	}
+	t := scalarTypes[typ.Kind()]
 	switch {
-	case field.Type == reflect.TypeFor[uuid.UUID]():
-		t = field.Type
+	case typ == reflect.TypeFor[uuid.UUID]():
+		t = typ
 	case t == nil:
 		return f, fmt.Errorf("unsupported %s type %s", f.source, field.Type)
 	case t.Kind() != reflect.String && t.Kind() != reflect.Bool:
@@ -234,6 +240,13 @@ func (f *parameterBinding) read(r *http.Request, query url.Values, dst reflect.V
 		if f.required {
 			return f.failure(MissingParameter, nil)
 		}
+		if f.pointer && !dst.IsNil() {
+			// The request is a shallow copy of the registered defaults.
+			// 请求是注册时默认值的浅拷贝，指针值需要独立存储。
+			value := reflect.New(dst.Type().Elem())
+			value.Elem().Set(dst.Elem())
+			dst.Set(value)
+		}
 	case 1:
 		if err := f.bindValue(dst, values[0]); err != nil {
 			return f.failure(InvalidParameter, err)
@@ -244,7 +257,7 @@ func (f *parameterBinding) read(r *http.Request, query url.Values, dst reflect.V
 	return nil
 }
 
-func (b *binder) bind[T any](r *http.Request, req T) (T, *BindingError) {
+func (b *binder) bind[T any](r *http.Request, req T, cfg typedOptions) (T, *BindingError) {
 	if len(b.params) != 0 {
 		if failure := b.bindParameters(r, reflect.ValueOf(&req).Elem()); failure != nil {
 			return req, failure
@@ -261,15 +274,16 @@ func (b *binder) bind[T any](r *http.Request, req T) (T, *BindingError) {
 	}
 	// Decode through a pointer so JSON null cannot become a zero-valued request.
 	// 通过指针解码，避免把 JSON null 当成零值请求。
+	opts := decoder.JSONOptions{DisallowUnknownFields: cfg.rejectUnknown()}
 	if b.bodyFields == nil {
 		var body *T
-		if err := decoder.DecodeJSONBody(r, &body); err != nil || body == nil {
+		if err := decoder.DecodeJSONBodyWithOptions(r, &body, opts); err != nil || body == nil {
 			return req, bodyError(err)
 		}
 		return *body, nil
 	}
 	value := reflect.New(b.bodyPtrType)
-	if err := decoder.DecodeJSONBody(r, value.Interface()); err != nil || value.Elem().IsNil() {
+	if err := decoder.DecodeJSONBodyWithOptions(r, value.Interface(), opts); err != nil || value.Elem().IsNil() {
 		return req, bodyError(err)
 	}
 	body := value.Elem().Elem()
@@ -289,6 +303,10 @@ func bodyError(err error) *BindingError {
 }
 
 func (f *parameterBinding) bindValue(dst reflect.Value, raw string) error {
+	if f.pointer {
+		dst.Set(reflect.New(dst.Type().Elem()))
+		dst = dst.Elem()
+	}
 	if err := parseScalar(dst, raw, f.bits); err != nil {
 		return err
 	}

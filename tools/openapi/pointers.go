@@ -65,9 +65,15 @@ func normalizeNullable(s *jsonschema.Schema, tag reflect.StructTag) *jsonschema.
 	return s.AnyOf[0]
 }
 
-// Restore null at each pointer use without changing shared definitions.
-// 仅在使用指针的位置允许 null，保持共享定义本身的约束。
-func applyPointerTypes(t reflect.Type, root *jsonschema.Schema) {
+// Apply JSON v2 field semantics without making shared definitions nullable.
+// 按 JSON v2 处理字段语义，指针允许 null 的约束只作用于引用处。
+func applyJSONFields(t reflect.Type, root *jsonschema.Schema) {
+	resolve := func(s *jsonschema.Schema) *jsonschema.Schema {
+		if name, ok := strings.CutPrefix(s.Ref, "#/$defs/"); ok {
+			return root.Definitions[name]
+		}
+		return s
+	}
 	seen := make(map[*jsonschema.Schema]bool)
 	var visit func(reflect.Type, *jsonschema.Schema, reflect.StructTag) *jsonschema.Schema
 	visit = func(t reflect.Type, ref *jsonschema.Schema, tag reflect.StructTag) *jsonschema.Schema {
@@ -84,9 +90,7 @@ func applyPointerTypes(t reflect.Type, root *jsonschema.Schema) {
 		if t.Implements(reflect.TypeFor[schemaProvider]()) {
 			return ref
 		}
-		if name, ok := strings.CutPrefix(s.Ref, "#/$defs/"); ok {
-			s = root.Definitions[name]
-		}
+		s = resolve(s)
 		if s == nil || seen[s] {
 			return ref
 		}
@@ -104,6 +108,20 @@ func applyPointerTypes(t reflect.Type, root *jsonschema.Schema) {
 				return ref
 			}
 			for _, f := range httproute.JSONFields(t) {
+				// JSON v2 embeds a fallback map's entries in its parent object.
+				// JSON v2 将兜底 map 的键值直接嵌入父对象。
+				if f.Name == "" && f.Tag.Get("json") == ",embed" {
+					field, ok := s.Properties.Delete(f.GoName)
+					if !ok {
+						continue
+					}
+					s.Required = slices.DeleteFunc(s.Required, func(name string) bool { return name == f.GoName })
+					field = resolve(visit(indirectType(f.Type), field, ""))
+					if field != nil && (s.AdditionalProperties == nil || s.AdditionalProperties == jsonschema.FalseSchema) {
+						s.AdditionalProperties = field.AdditionalProperties
+					}
+					continue
+				}
 				if field, ok := s.Properties.Get(f.Name); ok {
 					s.Properties.Set(f.Name, visit(propertyType(f), field, f.Tag))
 				}

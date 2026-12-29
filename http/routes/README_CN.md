@@ -122,12 +122,25 @@ handler, err := routes.NewHandler(routeList, routes.HandlerOptions{})
 - 注册时检查请求和响应结构体中的 JSON 字段名冲突，包括嵌套结构体。为避免调用业务解码方法，带自定义解码器的类型跳过这项检查。未导出的嵌入字段需用 `json:"-"` 排除。只有纯 JSON 请求模型可以自定义整个请求的解码方式。混合绑定时可在具名请求体字段上实现自定义解码。
 - 挂载时按名称核对 `path` 标签和最终路径，名称必须唯一，字段顺序不限。端点自身的路径参数通过 `path` 绑定，通配符用 `path:"*"`。仅由中间件等组件读取的具名参数可通过 `routes.Parameters` 声明。动态前缀参数可用 `path` 绑定，未声明时自动推导为必填字符串。
 - `path`、`query`、`header` 支持字符串、布尔值、十进制有符号和无符号整数（不含 `uintptr`）、有限浮点数和 `uuid.UUID`。查询参数和请求头只接收单值，缺失时使用零值或 `default`。加 `,required` 要求该参数存在，不能同时声明默认值。
+- `query`、`header` 还支持上述类型的单层指针。给 `Enabled *bool` 添加 `query:"enabled"` 时，缺失得到 `nil`，`?enabled=false` 得到指向 `false` 的指针。对 `*string`，`?text=` 得到指向空字符串的指针。每个请求独立持有指针值，包括默认值。OpenAPI 使用底层类型，通过 `required` 表示是否必填。
 - 数值型 `path`、`query`、`header` 参数可用 `min` 和 `max` 声明范围，包含边界。两者均可省略，也可单独或组合使用。例如 `query:"limit" min:"1" max:"100" default:"20"` 接受 1 到 100，单独的 `max:"0"` 允许有符号字段取零或负数。OpenAPI 只为声明的边界生成 `minimum`、`maximum`。
 - 字段不支持范围约束、边界无法按字段类型解析、`min > max` 或显式默认值越界时，注册会 panic。范围约束不影响参数是否必填。可选参数缺失且没有默认值时保留零值。
 - 请求头名称必须是合法的 HTTP token。`header:"Host"` 读取 `Request.Host`。注册时禁止用 `header` 标签声明 OpenAPI 保留的 `Accept`、`Authorization` 和 `Content-Type`。可通过 `routes.HTTP(ctx).Request.Header` 或中间件读取这些请求头。
 - JSON 请求和响应中的时长需要明确单位。注册时拒绝直接使用 `time.Duration`。可使用 `TimeoutMS int64` 这样的整数字段，或自定义 JSON 编码或解码的类型。
-- 有 `json` 字段时必须提交非 null 的 `application/json` 请求体。字段名区分大小写，未知字段忽略，缺失字段取零值。请求体不能覆盖其他来源的字段。按需用 `LimitBody` 限制大小。
+- 有 `json` 字段时必须提交非 null 的 `application/json` 请求体。字段名默认区分大小写，未知字段默认忽略，缺失字段取零值。请求体不能覆盖其他来源的字段。按需用 `LimitBody` 限制大小。
 - 纯 JSON 请求直接解码到请求类型。参数绑定和混合请求按预先记录的字段索引用反射赋值。默认情况下，参数或 JSON 错误返回 400，超出配置的大小限制返回 413，媒体类型错误返回 415。
+
+在 Blueprint 上启用严格 JSON 绑定后，可以为个别端点关闭。
+
+```go
+api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+api.Post("/items", "Create item", createItem)
+api.Post("/webhook", "Receive event", receiveEvent, routes.StrictJSON(false))
+```
+
+`Include` 和 `Add` 仅在路由未指定策略时继承父蓝图的设置。严格模式将未知字段映射为 `InvalidJSON`，包括默认匹配规则下的大小写错误和嵌套结构体中的未知字段。缺失字段仍取零值。JSON v2 的显式规则继续生效，`case:ignore` 允许其他拼写，`json:",embed"` 的兜底 map 按值类型接收额外字段。
+
+OpenAPI 对普通请求结构体按绑定策略描述额外字段，严格模式生成 `additionalProperties: false`。兜底 map 的值类型决定额外字段的 Schema。`case:ignore` 字段只公布标签中的标准拼写。手动解码的请求体、替换模型和自定义解码器接管的子树不继承宽松策略。自定义解码器的实际规则可通过 `JSONSchema` 声明。
 
 用 `struct{}` 表示空输入或空输出。请求类型为 `struct{}` 时无需绑定参数。响应类型为 `struct{}` 时成功默认返回 204 空响应，其他类型默认返回 200 JSON。OpenAPI 使用相同的状态码和响应体。
 
@@ -161,9 +174,11 @@ if errors.Is(err, ErrItemNotFound) {
 }
 ```
 
-用 `%w` 包装后仍返回指定的状态码和原始 `code`、`message`，包装信息不会发送给客户端。普通错误、超出 400–599 的错误状态码和响应编码失败均返回 500 `internal_error`。
+需要自定义 JSON 错误体时使用 `routes.JSONError`。例如，在处理函数中返回 `itemResponse{}, routes.JSONError(409, conflict{Detail: "条目重复", Result: item})`，并在端点声明 `routes.JSONResponse(409, "Conflict", routes.SchemaOf[conflict](""))`。传入的响应体会直接发送给客户端，只应包含公开数据。
 
-请求取消后，处理函数可直接返回 `ctx.Err()` 或用 `%w` 包装它。请求上下文和返回错误都表示 `context.Canceled` 时，Kit 不写入响应，并丢弃暂存的响应头和 Cookie。仅取消业务子上下文时，直接返回该错误仍会得到 500。显式的 `routes.Error` 优先，`context.DeadlineExceeded` 未显式映射时仍返回 500。
+两种错误用 `%w` 包装后都保留原始状态码和响应体，包装信息不会发送给客户端。普通错误、超出 400–599 的错误状态码和响应编码失败均返回 500 `internal_error`。
+
+请求取消后，处理函数可直接返回 `ctx.Err()` 或用 `%w` 包装它。请求上下文和返回错误都表示 `context.Canceled` 时，Kit 不写入响应，并丢弃暂存的响应头和 Cookie。仅取消业务子上下文时，直接返回该错误仍会得到 500。显式的 `routes.Error` 或 `routes.JSONError` 优先，`context.DeadlineExceeded` 未显式映射时仍返回 500。
 
 强类型端点自动在 OpenAPI 中声明 `4XX` 和 `5XX`，共用 `response.ErrorResponse` 结构。上例的 404 默认由 `4XX` 覆盖。要在文档中单独列出 404，可添加 `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`。具体状态码优先于范围，文档选项不改变实际响应。
 
@@ -171,7 +186,7 @@ if errors.Is(err, ErrItemNotFound) {
 
 ### 请求绑定错误
 
-用 `DefaultBindingErrorMapper` 为 Blueprint 设置默认映射，用 `MapBindingError` 在单个强类型端点覆盖。`Include` 和 `Add` 保留路由已有的映射。返回 `routes.Error` 自定义响应，返回 `nil` 使用框架内置响应。要复用默认映射，像下面这样显式调用它。
+用 `DefaultBindingErrorMapper` 为 Blueprint 设置默认映射，用 `MapBindingError` 在单个强类型端点覆盖。`Include` 和 `Add` 保留路由已有的映射。返回 `routes.Error` 或 `routes.JSONError` 自定义响应，返回 `nil` 使用框架内置响应。要复用默认映射，像下面这样显式调用它。
 
 ```go
 mapBindingError := func(_ *http.Request, f routes.BindingError) error {
@@ -344,9 +359,15 @@ spec, err := openapi.Generate(routeList, openapi.Options{
 
 每个 operation 都需要显式指定全局唯一的 `OperationID`，并声明至少一个响应。`Blueprint` 自动从标签和函数签名推导参数、JSON 请求体、成功及错误响应。`default` 只在绑定时生效。用路由选项补充安全方案和其他响应。具名 `SchemaOf` 会生成稳定的 component。
 
+显式名称优先。自动名称冲突时，生成器逐级添加父目录，例如 `users.id.Result` 和 `orders.id.Result`。宽松请求与禁止额外字段的模型共用结构体时，自动生成的请求组件名会加上 `.Input`。标量集合等不受策略影响的类型仍共用组件。
+
+同一显式名称只能对应一种 Schema。生成器比较定义时忽略对象键的顺序，保留数字原文，因此 `1` 和 `1.0` 视为不同。请求和响应的约束不同时，分别使用 `routes.SchemaOf[Item]("ItemInput")` 和 `routes.SchemaOf[Item]("Item")`。包路径和类型名都相同的不同局部类型也需要单独指定名称。
+
 自动推导的 `path`、`query` 和 `header` 参数按实际绑定类型生成 OpenAPI。即使具名 `uint64` 在 JSON 中编码为字符串，作为参数时仍是整数。`min` 和 `max` 只约束当前参数。JSON schema 自定义方法仍作用于请求体、响应体和显式声明的 schema。
 
 JSON v2 默认将 `[N]byte` 编码为 Base64 字符串。OpenAPI 用 `type: string` 和 `contentEncoding: base64` 描述这种编码。使用自定义编解码器时，可通过 `JSONSchemaAlias()` 指定实际的 JSON 类型，或用 `JSONSchema() *jsonschema.Schema` 提供完整的 schema。要调整自动推导的 schema，可实现 `JSONSchemaExtend(*jsonschema.Schema)`。
+
+声明独立 `$id` 的自定义 Schema 保留自己的 `$defs` 和 `$dynamicRef`。OpenAPI 加载器会按整份文档解析以 `#` 开头的 `$ref`，因此生成器在独立 Schema 内拒绝这类引用。可以内联被引用的 Schema，或不声明独立 `$id`，改用文档级组件。
 
 指针类型允许 JSON `null`。例如，`Name *string` 可以是必填字段，同时允许值为 `null`。使用 `omitempty` 或 `omitzero` 将字段标为可选。显式声明 `jsonschema:"nullable"` 也允许 `null`。如果 `JSONSchemaProperty(name string) any` 返回非 nil 值，属性的 schema 和可空性由该值的类型决定。嵌入字段使用声明该字段的结构体上的方法。
 

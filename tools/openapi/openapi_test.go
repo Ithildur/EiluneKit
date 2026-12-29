@@ -204,12 +204,42 @@ func TestGenerateRejectsContractDrift(t *testing.T) {
 			"204": {Description: "No widgets"},
 		},
 	}
+	secured := func(scheme routes.SecurityScheme) routes.Route {
+		r := valid.Clone()
+		r.Auth = routes.AuthRequired
+		r.Security = []routes.SecurityRequirement{{scheme}}
+		return r
+	}
+	api := routes.NewBlueprint()
+	payload := routes.SchemaOf[updateWidgetRequest]("Payload")
+	api.Post("/widgets", "", func(_ context.Context, req updateWidgetRequest) (updateWidgetRequest, error) {
+		return req, nil
+	}, routes.OperationID("createWidget"), routes.JSONBody(payload, true), routes.JSONResponse(200, "Created", payload))
 
 	tests := []struct {
 		name   string
 		routes []routes.Route
 		want   string
 	}{
+		{
+			name:   "loose request and closed response with one component name",
+			routes: api.Routes(),
+			want:   `schema component "Payload" has conflicting definitions`,
+		},
+		{
+			name: "API key with HTTP scheme",
+			routes: []routes.Route{secured(routes.SecurityScheme{
+				Name: "Key", Type: routes.SecurityAPIKey, ParameterName: "X-Key", In: routes.ParameterHeader, Scheme: "bearer",
+			})},
+			want: "API-key scheme must not declare HTTP scheme fields",
+		},
+		{
+			name: "bearer format on basic auth",
+			routes: []routes.Route{secured(routes.SecurityScheme{
+				Name: "Basic", Type: routes.SecurityHTTP, Scheme: "basic", BearerFormat: "JWT",
+			})},
+			want: `security scheme "Basic"`,
+		},
 		{
 			name: "duplicate operation ID",
 			routes: []routes.Route{

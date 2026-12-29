@@ -177,6 +177,10 @@ func TestBindingErrorMapping(t *testing.T) {
 }
 
 func TestTypedHandlerErrors(t *testing.T) {
+	type problem struct {
+		Detail string `json:"detail"`
+		Result int    `json:"result"`
+	}
 	for _, tc := range []struct {
 		err    error
 		status int
@@ -185,6 +189,9 @@ func TestTypedHandlerErrors(t *testing.T) {
 		{routes.Error(http.StatusBadRequest, "invalid_id", "invalid ID"), 400, `{"code":"invalid_id","message":"invalid ID"}`},
 		{fmt.Errorf("private details: %w", routes.Error(http.StatusNotFound, "not_found", "item not found")), 404, `{"code":"not_found","message":"item not found"}`},
 		{routes.Error(http.StatusServiceUnavailable, "busy", "try later"), 503, `{"code":"busy","message":"try later"}`},
+		{fmt.Errorf("private: %w", routes.JSONError(409, problem{"duplicate", 7})), 409, `{"detail":"duplicate","result":7}`},
+		{routes.JSONError(422, math.NaN()), 500, `{"code":"internal_error","message":"internal server error"}`},
+		{routes.JSONError(399, "private"), 500, `{"code":"internal_error","message":"internal server error"}`},
 		{errors.New("private details"), 500, `{"code":"internal_error","message":"internal server error"}`},
 		{routes.Error(http.StatusOK, "bad_status", "private details"), 500, `{"code":"internal_error","message":"internal server error"}`},
 	} {
@@ -196,6 +203,180 @@ func TestTypedHandlerErrors(t *testing.T) {
 		if w.Code != tc.status || w.Body.String() != tc.body {
 			t.Errorf("%v: got %d %s, want %d %s", tc.err, w.Code, w.Body, tc.status, tc.body)
 		}
+	}
+}
+
+type strictItem struct {
+	ID    int             `json:"id"`
+	Child *updateResponse `json:"child,omitempty"`
+}
+
+func (v *strictItem) UnmarshalJSON(data []byte) error {
+	type plain strictItem
+	return json.Unmarshal(data, (*plain)(v), json.RejectUnknownMembers(true))
+}
+
+func TestJSONBodySchemas(t *testing.T) {
+	type tags []string
+	type item struct {
+		Tags   tags            `json:"tags"`
+		Nested strictItem      `json:"nested"`
+		Direct *updateResponse `json:"direct,omitempty"`
+	}
+	api := routes.NewBlueprint()
+	ref := routes.SchemaOf[item]("")
+	api.Post("/items", "", func(_ context.Context, v item) (item, error) { return v, nil }, routes.OperationID("items"),
+		routes.Body(routes.RequestBody{Required: true, Content: routes.Content{"application/json": ref, "application/json; charset=utf-8": ref}}),
+		routes.JSONResponse(201, "Tags", routes.SchemaOf[tags]("TagList")))
+	api.Post("/custom", "", func(_ context.Context, v strictItem) (strictItem, error) { return v, nil }, routes.OperationID("custom"))
+	type metadata struct {
+		Extra map[string]string `json:",embed"`
+	}
+	api.Post("/metadata", "", func(_ context.Context, v metadata) (metadata, error) { return v, nil }, routes.OperationID("metadata"), routes.StrictJSON(true))
+	doc := generateTypedOpenAPI(t, api.Routes())
+	fallback := doc.Paths.Value("/metadata").Post.RequestBody.Value.Content["application/json"].Schema.Value
+	if fallback.VisitJSON(map[string]any{"color": "red"}) != nil || fallback.VisitJSON(map[string]any{"color": 3.0}) == nil {
+		t.Error("embedded map lost its value schema")
+	}
+	op := doc.Paths.Value("/items").Post
+	for media, body := range op.RequestBody.Value.Content {
+		s := body.Schema.Value
+		if s.VisitJSON(map[string]any{"tags": []any{"one"}, "nested": map[string]any{"id": 1.0}, "extra": true}) != nil {
+			t.Errorf("%s rejects unknown fields", media)
+		}
+		if s.Properties["tags"].Ref != "#/components/schemas/TagList" {
+			t.Errorf("%s split identical array: %s", media, s.Properties["tags"].Ref)
+		}
+		if s.Properties["nested"].Value.VisitJSON(map[string]any{"id": 1.0, "extra": true}) == nil {
+			t.Errorf("%s changed nested custom decoder schema", media)
+		}
+		child := map[string]any{"id": 1.0, "name": "a", "other": true}
+		if s.Properties["direct"].Value.VisitJSON(child) != nil || s.Properties["nested"].Value.Properties["child"].Value.VisitJSON(child) == nil {
+			t.Errorf("%s mixed nested policies", media)
+		}
+	}
+	custom := doc.Paths.Value("/custom").Post.RequestBody.Value.Content["application/json"].Schema
+	if custom.Value.VisitJSON(map[string]any{"id": 1.0, "extra": true}) == nil {
+		t.Error("changed custom decoder schema")
+	}
+	shared := routes.SchemaOf[item]("Item")
+	list := api.Routes()
+	routes.JSONBody(shared, true)(&list[0])
+	routes.JSONResponse(200, "Item", shared)(&list[0])
+	_, err := openapi.Generate(list, openapi.Options{Title: "Test", Version: "1"})
+	if err == nil || !strings.Contains(err.Error(), "Item") || !strings.Contains(err.Error(), "distinct") {
+		t.Fatalf("expected advice for incompatible explicit schemas, got %v", err)
+	}
+}
+
+func TestStrictJSON(t *testing.T) {
+	type payload struct {
+		Item updateResponse `json:"item"`
+	}
+	echo := func(_ context.Context, req payload) (payload, error) { return req, nil }
+	child := routes.NewBlueprint()
+	child.Post("/strict", "", echo, routes.OperationID("strict"))
+	child.Post("/loose", "", echo, routes.OperationID("loose"), routes.StrictJSON(false))
+	api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+	api.Include("/api", child)
+	mixed := routes.NewBlueprint()
+	mixed.Post("/mixed", "", func(context.Context, struct {
+		Filter string `query:"filter"`
+		Name   string `json:"name"`
+	}) (struct{}, error) {
+		return struct{}{}, nil
+	}, routes.OperationID("mixed"), routes.MapBindingError(func(_ *http.Request, e routes.BindingError) error {
+		if e.Kind == routes.InvalidJSON && e.Source == routes.SourceBody && errors.Is(e, decoder.ErrInvalidJSON) {
+			return routes.JSONError(422, struct {
+				Detail string `json:"detail"`
+			}{"invalid body"})
+		}
+		return nil
+	}))
+	api.Add(mixed.Routes()...)
+	list := api.Routes()
+	h := mustHandler(t, list)
+	doc := generateTypedOpenAPI(t, list)
+	routes.StrictJSON(false)(&list[0])
+	for _, tc := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/api/strict", `{"item":{"name":"ok"}}`, 200},
+		{"/api/strict", `{"Item":{}}`, 400},
+		{"/api/strict", `{"item":{"unknown":1}}`, 400},
+		{"/api/loose", `{"Item":{},"item":{"unknown":1}}`, 200},
+		{"/mixed", `{"filter":"body"}`, 422},
+	} {
+		r := httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.status || tc.status == 422 && w.Body.String() != `{"detail":"invalid body"}` {
+			t.Errorf("%s: %d %s", tc.path, w.Code, w.Body)
+		}
+	}
+	for _, path := range []string{"/api/strict", "/api/loose"} {
+		op := doc.Paths.Value(path).Post
+		req := op.RequestBody.Value.Content["application/json"].Schema.Value
+		res := op.Responses.Status(200).Value.Content["application/json"].Schema.Value
+		for _, input := range []map[string]any{
+			{"item": map[string]any{"id": 1.0, "name": "item"}, "extra": true},
+			{"item": map[string]any{"id": 1.0, "name": "item", "extra": true}},
+		} {
+			if (req.VisitJSON(input) == nil) != (path == "/api/loose") || res.VisitJSON(input) == nil {
+				t.Fatalf("%s: unexpected schema for %v", path, input)
+			}
+		}
+	}
+}
+
+func TestPointerParameters(t *testing.T) {
+	type count uint8
+	type filters struct {
+		Enabled *bool      `query:"enabled"`
+		Text    *string    `query:"text"`
+		Limit   *count     `query:"limit" min:"1" max:"10" default:"3"`
+		Trace   *uuid.UUID `header:"X-Trace,required"`
+	}
+	api := routes.NewBlueprint()
+	api.Get("/audit", "", func(_ context.Context, r filters) (string, error) {
+		if r.Trace == nil || *r.Trace != (uuid.UUID{}) || r.Limit == nil {
+			t.Fatal("missing bound value")
+		}
+		limit := *r.Limit
+		*r.Limit = 9
+		if r.Enabled == nil && r.Text == nil {
+			return fmt.Sprintf("absent %d", limit), nil
+		}
+		if r.Enabled == nil || r.Text == nil || *r.Text != "" {
+			t.Fatal("lost explicit empty value")
+		}
+		return fmt.Sprintf("%t %d", *r.Enabled, limit), nil
+	}, routes.OperationID("audit"))
+	list := api.Routes()
+	h := mustHandler(t, list)
+	for _, tc := range []struct{ query, want string }{
+		{"", `"absent 3"`}, {"?enabled=false&text=", `"false 3"`}, {"?enabled=true&text=&limit=10", `"true 10"`},
+		{"?enabled=z", ""}, {"?enabled=true&enabled=false", ""}, {"?limit=0", ""}, {"?limit=11", ""},
+	} {
+		r := httptest.NewRequest("GET", "/audit"+tc.query, nil)
+		r.Header.Set("X-Trace", "00000000-0000-0000-0000-000000000000")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if tc.want == "" && w.Code != 400 || tc.want != "" && (w.Code != 200 || w.Body.String() != tc.want) {
+			t.Errorf("%s: %d %s", tc.query, w.Code, w.Body)
+		}
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/audit", nil))
+	if w.Code != 400 {
+		t.Fatal("missing required pointer accepted")
+	}
+	p := generateTypedOpenAPI(t, list).Paths.Value("/audit").Get.Parameters
+	if p[0].Value.Required || !p[0].Value.Schema.Value.Type.Is("boolean") || p[0].Value.Schema.Value.VisitJSON(nil) == nil ||
+		!p[3].Value.Required || p[3].Value.Schema.Value.Format != "uuid" || p[2].Value.Schema.Value.VisitJSON(11.0) == nil {
+		t.Fatal("unexpected pointer parameter contract")
 	}
 }
 
@@ -487,6 +668,15 @@ func TestTypedDeclarations(t *testing.T) {
 		Timeout time.Duration `json:"timeout"`
 	}
 	rejectRequest[int](t)
+	rejectRequest[struct {
+		ID *int `path:"id"`
+	}](t)
+	rejectRequest[struct {
+		Flag **bool `query:"flag"`
+	}](t)
+	rejectRequest[struct {
+		Page *int `query:"page" min:"1" default:"0"`
+	}](t)
 	rejectRequest[struct {
 		ID int `path:"id" query:"id"`
 	}](t)

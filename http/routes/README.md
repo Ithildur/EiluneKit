@@ -122,12 +122,25 @@ The application supplies `items`. A `PATCH /tenants/acme/items/42?notify=false` 
 - Registration checks JSON field names for conflicts in request and response structs, including nested structs. Types with a custom decoder skip this check so registration never calls application decoders. Exclude unexported embedded fields with `json:"-"`. A custom decoder on the request type requires a JSON-only model. For mixed inputs, put the decoder on a named body field.
 - Mounting matches `path` tags by name against the final path. Names must be unique and field order is irrelevant. Bind endpoint parameters with `path`, including `path:"*"` for wildcards. Use `routes.Parameters` for named parameters consumed outside the model, such as by middleware. Dynamic prefix parameters can be bound with `path` and default to required strings when undeclared.
 - `path`, `query` and `header` accept strings, booleans, signed and unsigned decimal integers (except `uintptr`), finite floats and `uuid.UUID`. Query and header parameters accept a single value. Missing values use the zero value or `default`. Use `,required` to require presence and omit the default.
+- `query` and `header` also accept a single pointer to any supported parameter type. For `Enabled *bool` tagged `query:"enabled"`, omission gives `nil` and `?enabled=false` gives a pointer to `false`. For `*string`, `?text=` gives a pointer to `""`. Each request gets its own value, including defaults. OpenAPI uses the underlying type and describes presence with `required`.
 - Numeric `path`, `query` and `header` parameters accept optional, inclusive `min` and `max` tags. Use either, both or neither. For example, `query:"limit" min:"1" max:"100" default:"20"` accepts 1 through 100. `max:"0"` allows zero and negative values on signed fields. OpenAPI emits only the declared bounds as `minimum` and `maximum`.
 - Registration panics for unsupported fields, bounds that cannot be parsed as the field type, `min > max` or an explicit default outside the range. Bounds do not make an optional parameter required. If it is absent and has no default, the field keeps its zero value.
 - Header names must be valid HTTP tokens. `header:"Host"` reads `Request.Host`. Registration rejects `header` tags for the OpenAPI reserved names `Accept`, `Authorization` and `Content-Type`. Read these from `routes.HTTP(ctx).Request.Header` or in middleware.
 - JSON requests and responses must specify duration units. Registration rejects bare `time.Duration` values. Use an integer such as `TimeoutMS int64` or a type with custom JSON encoding or decoding.
-- Any `json` field requires a non-null `application/json` body. Field names are case-sensitive, unknown fields are ignored and omitted fields retain zero values. The body cannot overwrite other sources. Set a size limit with `LimitBody` as needed.
+- Any `json` field requires a non-null `application/json` body. Field names are case-sensitive by default, unknown fields are ignored by default and omitted fields retain zero values. The body cannot overwrite other sources. Set a size limit with `LimitBody` as needed.
 - JSON-only requests decode directly into the request type. Parameter binding and mixed requests use reflection to assign fields by cached index. By default, invalid parameters or JSON return 400, exceeding a configured body limit returns 413 and unsupported media types return 415.
+
+To reject unknown JSON fields across a Blueprint, enable strict binding and opt out on individual endpoints as needed.
+
+```go
+api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+api.Post("/items", "Create item", createItem)
+api.Post("/webhook", "Receive event", receiveEvent, routes.StrictJSON(false))
+```
+
+`Include` and `Add` inherit the parent policy only when the route has none. Strict binding reports `InvalidJSON` for unknown fields, including case mismatches under the default matching rules and unknown members of nested structs. Omitted fields still retain zero values. Explicit JSON v2 rules still apply. `case:ignore` accepts alternate spellings, and a fallback map tagged `json:",embed"` accepts extra members of its value type.
+
+OpenAPI follows the binding policy for ordinary request structs and sets `additionalProperties: false` in strict mode. A fallback map supplies the schema for extra members. OpenAPI lists only the canonical spelling for `case:ignore` fields. Manually decoded bodies, replacement models and subtrees handled by custom decoders keep their own schemas. Describe a custom decoder’s rules with `JSONSchema`.
 
 Use `struct{}` for empty input or output. As a request type it skips parameter binding. As a response type it defaults to 204 with no body. Other results default to 200 JSON. OpenAPI reflects the same status and response body.
 
@@ -161,9 +174,11 @@ if errors.Is(err, ErrItemNotFound) {
 }
 ```
 
-Wrapping with `%w` preserves the status, `code` and `message` without exposing the wrapper's text. Ordinary errors, error statuses outside 400–599 and response encoding failures return 500 `internal_error`.
+Use `routes.JSONError` for a different public JSON body. For example, return `itemResponse{}, routes.JSONError(409, conflict{Detail: "Duplicate item", Result: item})` and declare `routes.JSONResponse(409, "Conflict", routes.SchemaOf[conflict](""))` on the endpoint. The body is sent as supplied, so include only public data.
 
-When the request context is canceled, return `ctx.Err()` or wrap it with `%w`. If both the context and the returned error indicate `context.Canceled`, Kit writes no response and discards pending headers and cookies. Canceling a child context alone still produces 500 if its error reaches the handler boundary. An explicit `routes.Error` takes precedence, and `context.DeadlineExceeded` keeps the default 500 unless mapped explicitly.
+Wrapping either error with `%w` preserves the status and body without exposing the wrapper's text. Ordinary errors, error statuses outside 400–599 and response encoding failures return 500 `internal_error`.
+
+When the request context is canceled, return `ctx.Err()` or wrap it with `%w`. If both the context and the returned error indicate `context.Canceled`, Kit writes no response and discards pending headers and cookies. Canceling a child context alone still produces 500 if its error reaches the handler boundary. An explicit `routes.Error` or `routes.JSONError` takes precedence, and `context.DeadlineExceeded` keeps the default 500 unless mapped explicitly.
 
 Typed endpoints automatically declare `4XX` and `5XX` in OpenAPI using `response.ErrorResponse`. The `4XX` range covers the 404 above. To list it separately, add `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`. Specific statuses take precedence over ranges. Documentation options do not change runtime responses.
 
@@ -171,7 +186,7 @@ For typed HEAD endpoints, OpenAPI keeps descriptions and headers but omits all r
 
 ### Request binding errors
 
-Set a Blueprint default with `DefaultBindingErrorMapper` and override it on a typed endpoint with `MapBindingError`. `Include` and `Add` preserve a route’s existing mapper. Return `routes.Error` to customize the response or `nil` for the built-in response. To reuse the default mapper, call it explicitly as shown below.
+Set a Blueprint default with `DefaultBindingErrorMapper` and override it on a typed endpoint with `MapBindingError`. `Include` and `Add` preserve a route’s existing mapper. Return `routes.Error` or `routes.JSONError` to customize the response or `nil` for the built-in response. To reuse the default mapper, call it explicitly as shown below.
 
 ```go
 mapBindingError := func(_ *http.Request, f routes.BindingError) error {
@@ -344,9 +359,15 @@ spec, err := openapi.Generate(routeList, openapi.Options{
 
 Each operation requires an explicit, globally unique `OperationID` and at least one response. `Blueprint` infers parameters, JSON request bodies, success and error responses from tags and handler signatures. `default` only affects binding. Add security and other responses through route options. Named `SchemaOf` values become stable components.
 
+Explicit names take precedence. If automatic names collide, the generator adds parent directories until the names differ, such as `users.id.Result` and `orders.id.Result`. When a loose request shares a struct with a closed model, the generated request component gets an `.Input` suffix. Types unaffected by the policy, such as collections of scalars, still share a component.
+
+Each explicit name must describe a single schema. The generator ignores object key order when comparing definitions and preserves number literals, so `1` and `1.0` are distinct. For different request and response constraints, use `routes.SchemaOf[Item]("ItemInput")` and `routes.SchemaOf[Item]("Item")` respectively. Distinct local types with the same package path and type name also need separate names.
+
 For inferred `path`, `query` and `header` parameters, OpenAPI follows the type used for binding. A named `uint64` encoded as a JSON string is still an integer parameter. Its `min` and `max` tags apply only to that parameter. JSON schema methods still apply to request and response bodies and to explicitly declared schemas.
 
 JSON v2 encodes `[N]byte` as a Base64 string by default. OpenAPI uses `type: string` with `contentEncoding: base64` for this encoding. For a custom codec, describe the JSON representation with `JSONSchemaAlias()` or supply the complete schema with `JSONSchema() *jsonschema.Schema`. Use `JSONSchemaExtend(*jsonschema.Schema)` to customize an inferred schema.
+
+A custom schema with its own `$id` keeps its local `$defs` and `$dynamicRef` values. The OpenAPI loader resolves fragment-only `$ref` values against the whole document, so generation rejects them inside these schemas. Inline the referenced schema or use document-level components without a separate `$id`.
 
 Pointer types allow JSON `null`. A field such as `Name *string` can be required and still allow `null`. Use `omitempty` or `omitzero` to make the field optional. An explicit `jsonschema:"nullable"` also allows `null`. If `JSONSchemaProperty(name string) any` returns a non-nil value, its type determines the property schema, including nullability. For embedded fields, this method belongs to the struct that declares the field.
 
