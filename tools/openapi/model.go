@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"fmt"
 	"maps"
 	"reflect"
 	"strings"
@@ -13,8 +14,8 @@ import (
 // Select fields once, before assigning names or reflecting the model.
 // 在组件命名和反射之前统一选出实际可见的字段。
 type schemaModel struct {
-	fields   []schemaField
-	embedded bool
+	fields        []schemaField
+	projectFields bool
 }
 
 type schemaField struct {
@@ -27,7 +28,7 @@ func (b *builder) model(t reflect.Type) schemaModel {
 		return m
 	}
 	fields, embedded := jsonmodel.Fields(t)
-	m := schemaModel{fields: make([]schemaField, 0, len(fields)), embedded: embedded}
+	m := schemaModel{fields: make([]schemaField, 0, len(fields)), projectFields: embedded}
 members:
 	for _, f := range fields {
 		for p := &f; p != nil; p = p.Parent {
@@ -38,6 +39,7 @@ members:
 		field := schemaField{Field: f}
 		field.Type = propertyType(f)
 		field.alwaysEncoded = !f.ThroughPointer && alwaysEncoded(f)
+		m.projectFields = m.projectFields || f.Name == "-"
 		m.fields = append(m.fields, field)
 	}
 	b.models[t] = m
@@ -77,7 +79,7 @@ func (b *builder) reflectModel(r jsonschema.Reflector, wire reflect.Type) *jsons
 
 		var s *jsonschema.Schema
 		switch {
-		case b.models[t].embedded:
+		case b.models[t].projectFields:
 			s = b.models[t].reflectObject(r, defs)
 		case base64Array(t):
 			s = &jsonschema.Schema{Type: "string", ContentEncoding: "base64"}
@@ -140,7 +142,15 @@ func (m schemaModel) reflectObject(r jsonschema.Reflector, defs jsonschema.Defin
 			fallback = f.Type
 			continue
 		}
-		fields = append(fields, reflect.StructField{Name: f.GoName, Type: f.Type, Tag: f.Tag})
+		field := reflect.StructField{Name: f.GoName, Type: f.Type, Tag: f.Tag}
+		if f.Name == "-" {
+			// The reflector skips "-" even with options. Override only the json tag and use the field name.
+			// 反射库会跳过带选项的 "-"，仅覆盖 json 标签，让反射库使用字段名。
+			opts := strings.TrimPrefix(f.Tag.Get("json"), "-")
+			field.Name = f.Name
+			field.Tag = reflect.StructTag(fmt.Sprintf("json:%q %s", opts, f.Tag))
+		}
+		fields = append(fields, field)
 	}
 	s := reflectFields(r, defs, fields)
 	for _, f := range m.fields {

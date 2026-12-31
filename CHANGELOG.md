@@ -61,6 +61,7 @@
 
 - Typed routes can reject invalid parameters, invalid JSON, oversized bodies and unsupported media types before the upload finishes on HTTP/1.x keep-alive connections when the response writer supports full duplex.
 - OpenAPI respects JSON field shadowing, preserves explicit keys that match an embedded Go field name and allows all descendants of a nil embedded pointer to be omitted.
+- OpenAPI preserves the literal `-` property in fields such as `json:"-,omitempty"` while still excluding `json:"-"`.
 - OpenAPI applies inferred null and collection limits to `jsontext.Value` request fields and distinguishes input and output components for aliases of raw JSON.
 - OpenAPI preserves local `$defs` and `$dynamicRef` values in custom schemas that declare their own `$id`.
 - OpenAPI preserves large integers in JSON schemas and leaves literal `$ref` fields in enum values, defaults, constants and examples unchanged.

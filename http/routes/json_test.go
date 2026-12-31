@@ -284,6 +284,9 @@ func (rawAlias) JSONSchemaAlias() any { return jsontext.Value(nil) }
 func TestJSONSchemaFieldSelection(t *testing.T) {
 	type leaf struct {
 		Hidden string `json:"hidden"`
+		//lint:ignore SA5008 Test the literal dash key. Go 1.27 rejects the suggested single quotes.
+		Dash    string `json:"-,omitempty" jsonschema:"maxLength=4"`
+		Ignored int    `json:"-"`
 	}
 	type Shadow struct {
 		Inner leaf `json:"x,omitempty"`
@@ -322,6 +325,7 @@ func TestJSONSchemaFieldSelection(t *testing.T) {
 		{"/raw", `{"payload":null}`},
 		{"/raw", `{"payload":{"n":1}}`},
 		{"/mixed", `{"hidden":"inside"}`},
+		{"/mixed", `{"hidden":"inside","-":"kept"}`},
 	} {
 		w := postJSON(h, tc.path, tc.body)
 		if w.Code != 200 {
@@ -353,6 +357,9 @@ func TestJSONSchemaFieldSelection(t *testing.T) {
 		t.Fatal("omitted null leaked into the response schema")
 	}
 	body := doc.Paths.Value("/mixed").Post.RequestBody.Value.Content["application/json"].Schema.Value
+	if body.Properties["Ignored"] != nil || body.VisitJSON(map[string]any{"hidden": "ok", "-": "too long"}) == nil {
+		t.Fatal("incorrect field selection or constraints for the literal dash key")
+	}
 	if body.Properties["hidden"] == nil || body.VisitJSON(map[string]any{"hidden": "ok", "page": 1.0}) == nil {
 		t.Fatal("mixed request lost its embedded field or its unknown-field policy")
 	}
