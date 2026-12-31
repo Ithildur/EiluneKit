@@ -39,13 +39,13 @@ func httpError(status int, message string, body any) error {
 	return &httproute.Error{Status: status, Message: message, Body: body}
 }
 
-// SuccessStatus sets the default 2xx status for a typed response.
-// It panics for raw handlers or non-2xx codes. Status 204 or 205 requires a struct{} result.
-// SuccessStatus 设置强类型响应的默认 2xx 状态码。
-// 用于原生处理函数或指定非 2xx 状态码时 panic。204 和 205 要求返回 struct{}。
+// SuccessStatus sets the default 2xx status for a typed JSON response.
+// It panics for WebSocket or raw handlers and for non-2xx codes. Status 204 or 205 requires a struct{} result.
+// SuccessStatus 设置强类型 JSON 响应的默认 2xx 状态码。
+// 用于 WebSocket、原生处理函数或指定非 2xx 状态码时 panic。204 和 205 要求返回 struct{}。
 func SuccessStatus(status int) RouteOption {
 	return func(r *Route) {
-		h := r.typed()
+		h := r.jsonHandler()
 		if status < 200 || status > 299 {
 			panic(fmt.Sprintf("routes: %s %s: invalid success status %d", r.Method, r.Path, status))
 		}
@@ -66,40 +66,13 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 	if fn == nil {
 		panic("routes: nil handler function")
 	}
-	route := Route{Method: method, Path: path, Summary: summary, Responses: make(map[string]Response)}
-	var defaults Req
-	input, err := compileBinder(&route, reflect.ValueOf(&defaults).Elem())
-	if err != nil {
-		panic(fmt.Sprintf("routes: %s %s: %v", method, path, err))
-	}
 	result := reflect.TypeFor[Resp]()
-	if err := checkJSONModel(result, jsonmodel.HasEncoder); err != nil {
-		panic(fmt.Sprintf("routes: %s %s: response: %v", method, path, err))
-	}
-	handler := typedHandler{
-		paths: input.paths, responseType: result, status: http.StatusOK,
-		hasParams: len(input.params) != 0,
-	}
-	if input.bodyPtrType != nil {
-		handler.bodyType = input.bodyPtrType.Elem()
-	}
+	route := Route{Method: method, Path: path, Summary: summary}
+	handler := typedHandler{responseType: result, status: http.StatusOK}
 	if result == reflect.TypeFor[struct{}]() {
 		handler.status = http.StatusNoContent
 	}
-	handler.serve = func(w http.ResponseWriter, r *http.Request, cfg typedOptions) error {
-		req, failure := input.bind(r, defaults, cfg.jsonPolicy)
-		if failure != nil {
-			if httproute.RequestCanceled(r.Context(), failure.Err) {
-				return nil
-			}
-			if r.ProtoMajor == 1 && !r.Close && httproute.HasBody(r) {
-				// Let net/http send the rejection before draining a stalled upload.
-				// Writers without full-duplex support keep their normal behavior.
-				// 允许 net/http 在排空停滞的上传前发送错误。不支持全双工的写入器保持原有行为。
-				_ = http.NewResponseController(w).EnableFullDuplex()
-			}
-			return failure.mapError(r, cfg.mapBindingError)
-		}
+	b.register(route, handler, opts, func(w http.ResponseWriter, r *http.Request, req Req, cfg typedOptions) error {
 		ctx := &handlerContext{Context: r.Context(), Request: r, status: cfg.status}
 		out, err := fn(ctx, req)
 		if err != nil {
@@ -116,15 +89,71 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 		}
 		cfg.writeJSON(w, r, ctx.status, out, ctx.header)
 		return nil
+	})
+}
+
+// WebSocket binds path, query and header parameters before an HTTP/1.1 GET handshake.
+// The handler validates the handshake, upgrades the connection and owns its lifetime.
+// Use struct{} for no parameters. Request bodies, JSON decoder options and [SuccessStatus] panic at registration.
+// WebSocket 在 HTTP/1.1 GET 握手前绑定路径、查询和请求头参数。
+// 处理函数负责校验握手、升级连接并管理连接生命周期。
+// 无参数时使用 struct{}。声明请求体、配置 JSON 解码选项或使用 [SuccessStatus] 会在注册时 panic。
+func (b *Blueprint) WebSocket[Req any](path, summary string, fn func(http.ResponseWriter, *http.Request, Req), opts ...RouteOption) {
+	if fn == nil {
+		panic("routes: nil handler function")
+	}
+	route := Route{Method: http.MethodGet, Path: path, Summary: summary}
+	handler := typedHandler{status: http.StatusSwitchingProtocols}
+	b.register(route, handler, opts, func(w http.ResponseWriter, r *http.Request, req Req, _ typedOptions) error {
+		fn(w, r, req)
+		return nil
+	})
+}
+
+func (b *Blueprint) register[Req any](
+	route Route, handler typedHandler, opts []RouteOption,
+	serve func(http.ResponseWriter, *http.Request, Req, typedOptions) error,
+) {
+	var defaults Req
+	input, err := compileBinder(&route, reflect.ValueOf(&defaults).Elem())
+	if err != nil {
+		panic(fmt.Sprintf("routes: %s %s: %v", route.Method, route.Path, err))
+	}
+	if handler.responseType != nil {
+		if err := checkJSONModel(handler.responseType, jsonmodel.HasEncoder); err != nil {
+			panic(fmt.Sprintf("routes: %s %s: response: %v", route.Method, route.Path, err))
+		}
+	}
+	handler.paths = input.paths
+	handler.hasParams = len(input.params) != 0
+	if input.bodyPtrType != nil {
+		handler.bodyType = input.bodyPtrType.Elem()
+	}
+	handler.serve = func(w http.ResponseWriter, r *http.Request, cfg typedOptions) error {
+		req, failure := input.bind(r, defaults, cfg.jsonPolicy)
+		if failure != nil {
+			if httproute.RequestCanceled(r.Context(), failure.Err) {
+				return nil
+			}
+			if r.ProtoMajor == 1 && !r.Close && httproute.HasBody(r) {
+				// Let net/http send the rejection before draining a stalled upload.
+				// Writers without full-duplex support keep their normal behavior.
+				// 允许 net/http 在排空停滞的上传前发送错误。不支持全双工的写入器保持原有行为。
+				_ = http.NewResponseController(w).EnableFullDuplex()
+			}
+			return failure.mapError(r, cfg.mapBindingError)
+		}
+		return serve(w, r, req, cfg)
 	}
 	route.Handler = handler
+	route.Responses = make(map[string]Response)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&route)
 		}
 	}
-	if err := route.typed().validateResponses(route); err != nil {
-		panic(fmt.Sprintf("routes: %s %s: %v", method, path, err))
+	if err := route.typed().validateContract(route); err != nil {
+		panic(fmt.Sprintf("routes: %s %s: %v", route.Method, route.Path, err))
 	}
 	b.Add(route)
 }
@@ -137,8 +166,27 @@ func (r Route) typed() typedHandler {
 	return h
 }
 
-func (h typedHandler) validateResponses(r Route) error {
-	if httproute.StatusForbidsBody(h.status) && h.responseType != reflect.TypeFor[struct{}]() {
+func (r Route) jsonHandler() typedHandler {
+	h := r.typed()
+	if h.isWebSocket() {
+		panic("routes: expected a typed JSON endpoint")
+	}
+	return h
+}
+
+func (h typedHandler) isWebSocket() bool {
+	return h.status == http.StatusSwitchingProtocols
+}
+
+func (h typedHandler) validateContract(r Route) error {
+	if h.isWebSocket() {
+		if !strings.EqualFold(strings.TrimSpace(r.Method), http.MethodGet) {
+			return errors.New("WebSocket handshake requires GET")
+		}
+		if r.RequestBody != nil || h.bodyType != nil {
+			return errors.New("WebSocket handshake cannot declare a request body")
+		}
+	} else if httproute.StatusForbidsBody(h.status) && h.responseType != reflect.TypeFor[struct{}]() {
 		return fmt.Errorf("status %d requires a struct{} result", h.status)
 	}
 	for code, resp := range r.Responses {
@@ -166,7 +214,7 @@ func (r Route) ResolvedResponses() (map[string]Response, error) {
 	if !typed {
 		return cloneResponses(r.Responses), nil
 	}
-	if err := h.validateResponses(r); err != nil {
+	if err := h.validateContract(r); err != nil {
 		return nil, err
 	}
 	out := cloneResponses(r.Responses)
@@ -176,11 +224,7 @@ func (r Route) ResolvedResponses() (map[string]Response, error) {
 	h.addErrorResponses(out)
 	code := strconv.Itoa(h.status)
 	if _, ok := out[code]; !ok {
-		resp := Response{Description: cmp.Or(http.StatusText(h.status), "Success")}
-		if !httproute.StatusForbidsBody(h.status) {
-			resp.Content = Content{jsonMediaType: {Type: h.responseType}}
-		}
-		out[code] = resp
+		out[code] = h.successResponse()
 	}
 	if r.isHead() {
 		for code, resp := range out {
@@ -191,6 +235,25 @@ func (r Route) ResolvedResponses() (map[string]Response, error) {
 	return out, nil
 }
 
+func (h typedHandler) successResponse() Response {
+	if h.isWebSocket() {
+		required := Header{Required: true, Schema: SchemaOf[string]("")}
+		return Response{
+			Description: "WebSocket upgrade",
+			Headers: map[string]Header{
+				"Connection":           required,
+				"Upgrade":              required,
+				"Sec-WebSocket-Accept": required,
+			},
+		}
+	}
+	resp := Response{Description: cmp.Or(http.StatusText(h.status), "Success")}
+	if !httproute.StatusForbidsBody(h.status) {
+		resp.Content = Content{jsonMediaType: {Type: h.responseType}}
+	}
+	return resp
+}
+
 func (h typedHandler) addErrorResponses(out map[string]Response) {
 	schema := cmp.Or(h.errorSchema, SchemaOf[response.ErrorResponse](""))
 	add := func(code, description string) {
@@ -198,13 +261,16 @@ func (h typedHandler) addErrorResponses(out map[string]Response) {
 			out[code] = Response{Description: description, Content: Content{jsonMediaType: schema}}
 		}
 	}
-	add("4XX", "Client error")
-	add("5XX", "Server error")
 	status := func(code int) { add(strconv.Itoa(code), http.StatusText(code)) }
-	status(http.StatusInternalServerError)
 	if h.bodyType != nil || h.hasParams {
 		status(http.StatusBadRequest)
 	}
+	if h.isWebSocket() {
+		return
+	}
+	add("4XX", "Client error")
+	add("5XX", "Server error")
+	status(http.StatusInternalServerError)
 	if h.bodyType != nil {
 		status(http.StatusRequestEntityTooLarge)
 		status(http.StatusUnsupportedMediaType)

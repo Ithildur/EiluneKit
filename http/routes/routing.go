@@ -137,7 +137,7 @@ func MountWithOptions(r chi.Router, prefix string, routes []Route, opts MountOpt
 			if err := h.validatePath(path, withPathParameters(prefix, raw.Parameters)); err != nil {
 				return fmt.Errorf("routes: route[%d] %s %s: %w", i, method, path, err)
 			}
-			if err := h.validateResponses(raw); err != nil {
+			if err := h.validateContract(raw); err != nil {
 				return fmt.Errorf("routes: route[%d] %s %s: %w", i, method, path, err)
 			}
 		}

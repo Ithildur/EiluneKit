@@ -42,6 +42,7 @@
 
 ### Added
 
+- `Blueprint.WebSocket` binds and validates path, query and header parameters before calling `func(http.ResponseWriter, *http.Request, Req)`. Use `struct{}` for no parameters. Binding failures use the configured mapper. `Route.ResolvedResponses` and OpenAPI infer the HTTP 101 response. The application owns the upgrade and session.
 - Enable `decoder.JSONOptions.ValidateFields` to check required JSON members and reject null for non-nullable fields and collection elements. Match `decoder.ErrMissingField` and read `json.SemanticError.JSONPointer` to locate a missing field.
 - Set typed JSON limits with `routes.DefaultJSONOptions` and `routes.JSONOptions`, or supply a decoder with `DefaultJSONDecoder` and `JSONDecoder`. Inspect null, depth, collection and byte-limit failures through the binding error chain. OpenAPI reflects non-null and collection constraints on inferred inputs.
 - Map ordinary typed handler errors and JSON encoding failures with `routes.DefaultErrorMapper` and `routes.MapError`. Use `DefaultErrorSchema` and `ErrorSchema` to describe automatic error responses.

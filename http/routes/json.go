@@ -19,6 +19,9 @@ type jsonPolicy struct {
 }
 
 func (h *typedHandler) inheritJSON(parent jsonPolicy) {
+	if h.bodyType == nil {
+		return
+	}
 	if h.options == nil {
 		h.options = parent.options
 		if h.strictJSON == nil {
@@ -28,7 +31,7 @@ func (h *typedHandler) inheritJSON(parent jsonPolicy) {
 	if h.decode == nil {
 		h.decode = parent.decode
 	}
-	if h.bodyType != nil && h.decode == nil && h.options != nil && h.options.ValidateFields {
+	if h.decode == nil && h.options != nil && h.options.ValidateFields {
 		jsonmodel.InputFor(reflect.PointerTo(h.bodyType))
 	}
 }
@@ -64,11 +67,11 @@ func DefaultJSONOptions(opts decoder.JSONOptions) BlueprintOption {
 	return func(c *routeDefaults) { c.setOptions(opts) }
 }
 
-// JSONOptions replaces all JSON options for a typed endpoint, including zero values.
-// JSONOptions 整体替换强类型端点的 JSON 配置，零值也生效。
+// JSONOptions replaces all options for a typed JSON endpoint, including zero values.
+// JSONOptions 整体替换强类型 JSON 端点的解码配置，零值也生效。
 func JSONOptions(opts decoder.JSONOptions) RouteOption {
 	return func(r *Route) {
-		h := r.typed()
+		h := r.jsonHandler()
 		h.setOptions(opts)
 		r.Handler = h
 	}
@@ -80,11 +83,11 @@ func DefaultJSONDecoder(fn decoder.JSONDecoder) BlueprintOption {
 	return func(c *routeDefaults) { c.decode = fn }
 }
 
-// JSONDecoder overrides body decoding for a typed endpoint. A nil decoder inherits the default.
-// JSONDecoder 覆盖强类型端点的请求体解码器。传入 nil 时继承默认解码器。
+// JSONDecoder overrides body decoding for a typed JSON endpoint. A nil decoder inherits the default.
+// JSONDecoder 覆盖强类型 JSON 端点的请求体解码器。传入 nil 时继承默认解码器。
 func JSONDecoder(fn decoder.JSONDecoder) RouteOption {
 	return func(r *Route) {
-		h := r.typed()
+		h := r.jsonHandler()
 		h.decode = fn
 		r.Handler = h
 	}
@@ -97,13 +100,13 @@ func DefaultStrictJSON(enabled bool) BlueprintOption {
 	return func(c *routeDefaults) { c.strictJSON = &enabled }
 }
 
-// StrictJSON overrides the Blueprint policy for one typed route.
-// When enabled, unknown JSON fields cause [InvalidJSON]. It panics for raw handlers.
-// StrictJSON 覆盖单个强类型路由的蓝图策略。启用后未知字段导致 [InvalidJSON]。
-// 用于原生 HTTP 处理函数时 panic。
+// StrictJSON overrides the Blueprint policy for one typed JSON route.
+// When enabled, unknown JSON fields cause [InvalidJSON]. It panics for WebSocket or raw handlers.
+// StrictJSON 覆盖单个强类型 JSON 路由的蓝图策略。启用后未知字段导致 [InvalidJSON]。
+// 用于 WebSocket 或原生 HTTP 处理函数时 panic。
 func StrictJSON(enabled bool) RouteOption {
 	return func(r *Route) {
-		h := r.typed()
+		h := r.jsonHandler()
 		h.strictJSON = &enabled
 		r.Handler = h
 	}

@@ -235,7 +235,7 @@ Wrapping either error with `%w` preserves the status and body without exposing t
 
 When the request context is canceled, return `ctx.Err()` or wrap it with `%w`. If both the context and the returned error indicate `context.Canceled`, Kit writes no response and discards pending headers and cookies. Canceling a child context alone still produces 500 if its error reaches the handler boundary. An explicit `routes.Error` or `routes.JSONError` takes precedence, and `context.DeadlineExceeded` keeps the default 500 unless mapped explicitly.
 
-Typed endpoints automatically declare `4XX` and `5XX` in OpenAPI using `response.ErrorResponse`. The `4XX` range covers the 404 above. To list it separately, add `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`. Specific statuses take precedence over ranges. Documentation options do not change runtime responses.
+Typed JSON endpoints automatically declare `4XX` and `5XX` in OpenAPI using `response.ErrorResponse`. The `4XX` range covers the 404 above. To list it separately, add `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`. Specific statuses take precedence over ranges. Documentation options do not change runtime responses.
 
 For typed HEAD endpoints, OpenAPI keeps descriptions and headers but omits all response bodies, including explicitly declared ones.
 
@@ -349,6 +349,31 @@ api.Put("/items/{id}", "Update item", putItem,
 - A handler error or JSON encoding failure discards the pending headers, cookies and status while preserving headers already set by middleware.
 
 `routes.HTTP(ctx)` returns `*routes.HTTPState`. Use the handler’s context or a derived context and access this state synchronously during the call. A context without this state causes a panic. Middleware and raw handlers use their HTTP arguments directly.
+
+### WebSocket
+
+`WebSocket` binds the parameters of an HTTP/1.1 GET handshake. Use `struct{}` when there are no parameters.
+
+```go
+type joinRequest struct {
+	RoomID int64   `path:"roomID" min:"1"`
+	Cursor *uint64 `query:"cursor"`
+	Client string  `header:"X-Client,required"`
+}
+
+api.WebSocket("/rooms/{roomID}", "Join a room",
+	func(w http.ResponseWriter, r *http.Request, req joinRequest) {
+		joinRoom(w, r, req.RoomID, req.Cursor, req.Client)
+	},
+	routes.OperationID("joinRoom"),
+)
+```
+
+Route middleware and authentication run before parameter binding. The same path, query and header rules as `Get` apply. A binding failure skips the handler and uses `DefaultBindingErrorMapper` or `MapBindingError`. Request body declarations, JSON decoder options and `SuccessStatus` panic at registration.
+
+The handler receives the original HTTP writer and request from the middleware chain, including for ordinary GET requests. Check access and origin, then use your WebSocket library to validate the handshake and upgrade the connection. Kit writes nothing after calling the handler. The application owns message limits, cancellation and connection closure. [http.Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown) does not close or wait for hijacked connections.
+
+`ResolvedResponses` and OpenAPI infer a bodyless 101 with `Connection`, `Upgrade` and `Sec-WebSocket-Accept` headers, plus a 400 binding error when the model binds parameters. Use `routes.Respond` to override a response or document other handshake errors.
 
 ### Native HTTP handlers
 

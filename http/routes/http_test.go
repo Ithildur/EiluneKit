@@ -30,6 +30,111 @@ func mustHandler(t *testing.T, list []routes.Route) http.Handler {
 	return h
 }
 
+func TestWebSocketHandshake(t *testing.T) {
+	type joinRequest struct {
+		Room   int64   `path:"room" min:"1"`
+		Cursor *uint64 `query:"cursor" default:"7"`
+		Client string  `header:"X-Client,required"`
+	}
+	type problem struct {
+		Field string `json:"field"`
+	}
+	var calls int
+	child := routes.NewBlueprint()
+	child.WebSocket("/rooms/{room}", "Join a room", func(w http.ResponseWriter, r *http.Request, req joinRequest) {
+		calls++
+		if req.Room != 42 || req.Client != "app" || req.Cursor == nil || middleware.RequestIDFromContext(r.Context()) != "trace" {
+			t.Fatalf("incorrect handshake input: %+v", req)
+		}
+		w.Header().Set("X-Cursor", fmt.Sprint(*req.Cursor))
+		*req.Cursor = 99
+		w.WriteHeader(http.StatusUpgradeRequired)
+	}, routes.OperationID("joinRoom"), routes.Use(middleware.RequestID),
+		routes.Security(routes.SecurityRequirement{{Name: "BearerAuth", Type: routes.SecurityHTTP, Scheme: "bearer"}}),
+		routes.EmptyResponse(http.StatusUpgradeRequired, "WebSocket required"))
+	api := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired),
+		routes.DefaultErrorSchema(routes.SchemaOf[problem]("Problem")),
+		routes.DefaultBindingErrorMapper(func(_ *http.Request, e routes.BindingError) error {
+			return routes.JSONError(400, problem{e.Name})
+		}))
+	api.Include("/api", child)
+	list := api.Routes()
+	h := mustHandler(t, list)
+	for _, tc := range []struct {
+		path, client string
+		status       int
+		body, cursor string
+	}{
+		{"0", "", 400, `{"field":"room"}`, ""},
+		{"42", "", 400, `{"field":"X-Client"}`, ""},
+		{"42?cursor=1&cursor=2", "app", 400, `{"field":"cursor"}`, ""},
+		{"42?cursor=-1", "app", 400, `{"field":"cursor"}`, ""},
+		{"42", "app", 426, "", "7"},
+		{"42?cursor=0", "app", 426, "", "0"},
+		{"42", "app", 426, "", "7"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/api/rooms/"+tc.path, nil)
+		r.Header.Set("X-Request-ID", "trace")
+		if tc.client != "" {
+			r.Header.Set("X-Client", tc.client)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated handshake: %d", w.Code)
+		}
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, r.WithContext(routes.WithAuthenticated(r.Context())))
+		if w.Code != tc.status || w.Body.String() != tc.body || w.Header().Get("X-Cursor") != tc.cursor {
+			t.Fatalf("%s: %d %s %v", tc.path, w.Code, w.Body, w.Header())
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("handler called %d times", calls)
+	}
+
+	op := generateTypedOpenAPI(t, list).Paths.Value("/api/rooms/{room}").Get
+	if op.OperationID != "joinRoom" || len(op.Parameters) != 3 || op.Parameters[0].Value.Name != "room" ||
+		!op.Parameters[0].Value.Schema.Value.Type.Is("integer") || !op.Parameters[2].Value.Required ||
+		op.RequestBody != nil || op.Responses.Len() != 3 || op.Responses.Value("426") == nil {
+		t.Fatalf("unexpected handshake contract: %+v", op)
+	}
+	if got := op.Responses.Value("400").Value.Content["application/json"].Schema.Ref; got != "#/components/schemas/Problem" {
+		t.Fatalf("binding failure schema: %s", got)
+	}
+	upgrade := op.Responses.Value("101")
+	if upgrade == nil || len(upgrade.Value.Content) != 0 {
+		t.Fatalf("expected a bodyless 101 response: %+v", upgrade)
+	}
+	for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Accept"} {
+		if header := upgrade.Value.Headers[name]; header == nil || !header.Value.Required {
+			t.Errorf("missing required response header %s", name)
+		}
+	}
+}
+
+func TestWebSocketDeclarations(t *testing.T) {
+	api := routes.NewBlueprint()
+	empty := func(http.ResponseWriter, *http.Request, struct{}) {}
+	mustPanic(t, func() {
+		type body struct {
+			Name string `json:"name"`
+		}
+		api.WebSocket("/", "", func(http.ResponseWriter, *http.Request, body) {})
+	})
+	for _, opt := range []routes.RouteOption{
+		routes.JSONBody(routes.SchemaOf[string](""), true), routes.StrictJSON(true), routes.SuccessStatus(204),
+		routes.JSONResponse(101, "Unexpected body", routes.SchemaOf[string]("")),
+	} {
+		mustPanic(t, func() { api.WebSocket("/", "", empty, opt) })
+	}
+	api.WebSocket("/events", "", empty, routes.OperationID("events"), routes.EmptyResponse(101, "Events"))
+	responses := generateTypedOpenAPI(t, api.Routes()).Paths.Value("/events").Get.Responses
+	if responses.Len() != 1 || *responses.Value("101").Value.Description != "Events" {
+		t.Fatal("expected only the explicit handshake")
+	}
+}
+
 func TestNewHandlerRequestBoundary(t *testing.T) {
 	var calls []string
 	var logs bytes.Buffer

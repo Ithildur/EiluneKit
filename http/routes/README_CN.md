@@ -235,7 +235,7 @@ if errors.Is(err, ErrItemNotFound) {
 
 请求取消后，处理函数可直接返回 `ctx.Err()` 或用 `%w` 包装它。请求上下文和返回错误都表示 `context.Canceled` 时，Kit 不写入响应，并丢弃暂存的响应头和 Cookie。仅取消业务子上下文时，直接返回该错误仍会得到 500。显式的 `routes.Error` 或 `routes.JSONError` 优先，`context.DeadlineExceeded` 未显式映射时仍返回 500。
 
-强类型端点自动在 OpenAPI 中声明 `4XX` 和 `5XX`，共用 `response.ErrorResponse` 结构。上例的 404 默认由 `4XX` 覆盖。要在文档中单独列出 404，可添加 `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`。具体状态码优先于范围，文档选项不改变实际响应。
+强类型 JSON 端点自动在 OpenAPI 中声明 `4XX` 和 `5XX`，共用 `response.ErrorResponse` 结构。上例的 404 默认由 `4XX` 覆盖。要在文档中单独列出 404，可添加 `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`。具体状态码优先于范围，文档选项不改变实际响应。
 
 对于强类型 HEAD 端点，OpenAPI 保留响应描述和响应头，省略所有响应体，包括显式声明的响应体。
 
@@ -349,6 +349,31 @@ api.Put("/items/{id}", "Update item", putItem,
 - 处理函数返回错误或 JSON 编码失败时，框架丢弃暂存的响应头、Cookie 和状态码，保留中间件已设置的响应头。
 
 `routes.HTTP(ctx)` 返回 `*routes.HTTPState`。使用处理函数收到的 `ctx` 或其派生 context，仅在处理函数执行期间同步访问。传入不含该状态的 context 会 panic。中间件和原生 HTTP 处理函数直接使用各自的 HTTP 参数。
+
+### WebSocket
+
+`WebSocket` 绑定 HTTP/1.1 GET 握手参数。无参数时使用 `struct{}`。
+
+```go
+type joinRequest struct {
+	RoomID int64   `path:"roomID" min:"1"`
+	Cursor *uint64 `query:"cursor"`
+	Client string  `header:"X-Client,required"`
+}
+
+api.WebSocket("/rooms/{roomID}", "Join a room",
+	func(w http.ResponseWriter, r *http.Request, req joinRequest) {
+		joinRoom(w, r, req.RoomID, req.Cursor, req.Client)
+	},
+	routes.OperationID("joinRoom"),
+)
+```
+
+路由中间件和认证先于参数绑定执行。路径、查询和请求头沿用 `Get` 的绑定规则。绑定失败时跳过处理函数，使用 `DefaultBindingErrorMapper` 或 `MapBindingError` 映射错误。声明请求体、配置端点 JSON 解码选项或使用 `SuccessStatus` 会在注册时 panic。
+
+处理函数接收中间件传入的原始 HTTP 写入器和请求，普通 GET 也会进入处理函数。检查访问权限和来源后，使用所选的 WebSocket 库校验握手并升级连接。Kit 调用处理函数后不再写入响应。消息限制、取消和连接关闭由应用管理。[http.Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown) 不会关闭或等待已接管的连接。
+
+`ResolvedResponses` 和 OpenAPI 推导出无响应体的 101 响应及 `Connection`、`Upgrade` 和 `Sec-WebSocket-Accept` 响应头。模型绑定参数时还会声明 400 绑定错误。使用 `routes.Respond` 覆盖已有响应或描述其他握手错误。
 
 ### 原生 HTTP 处理函数
 
