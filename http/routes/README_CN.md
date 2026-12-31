@@ -125,7 +125,7 @@ handler, err := routes.NewHandler(routeList, routes.HandlerOptions{})
 - `query`、`header` 还支持上述类型的单层指针。给 `Enabled *bool` 添加 `query:"enabled"` 时，缺失得到 `nil`，`?enabled=false` 得到指向 `false` 的指针。对 `*string`，`?text=` 得到指向空字符串的指针。每个请求独立持有指针值，包括默认值。OpenAPI 使用底层类型，通过 `required` 表示是否必填。
 - 数值型 `path`、`query`、`header` 参数可用 `min` 和 `max` 声明范围，包含边界。两者均可省略，也可单独或组合使用。例如 `query:"limit" min:"1" max:"100" default:"20"` 接受 1 到 100，单独的 `max:"0"` 允许有符号字段取零或负数。OpenAPI 只为声明的边界生成 `minimum`、`maximum`。
 - 字段不支持范围约束、边界无法按字段类型解析、`min > max` 或显式默认值越界时，注册会 panic。范围约束不影响参数是否必填。可选参数缺失且没有默认值时保留零值。
-- 请求头名称必须是合法的 HTTP token。`header:"Host"` 读取 `Request.Host`。注册时禁止用 `header` 标签声明 OpenAPI 保留的 `Accept`、`Authorization` 和 `Content-Type`。可通过 `routes.HTTP(ctx).Request.Header` 或中间件读取这些请求头。
+- 请求头名称必须是合法的 HTTP token。`header:"Host"` 读取 `Request.Host`。HTTP 处理函数可以绑定 `Accept`、`Authorization` 和 `Content-Type`。可选的 OpenAPI 生成器会拒绝将这三个名称声明为请求头参数。需要生成文档时，通过 `routes.HTTP(ctx).Request.Header` 或中间件读取它们，并单独声明媒体类型或安全方案。
 - JSON 请求和响应中的时长需要明确单位。注册时拒绝直接使用 `time.Duration`。可使用 `TimeoutMS int64` 这样的整数字段，或自定义 JSON 编码或解码的类型。
 - 有 `json` 字段时必须提交非 null 的 `application/json` 请求体。字段名默认区分大小写，未知字段默认忽略，缺失字段取零值。请求体不能覆盖其他来源的字段。按需用 `LimitBody` 限制大小。
 - 纯 JSON 请求直接解码到请求类型。参数绑定和混合请求按预先记录的字段索引用反射赋值。默认情况下，参数或 JSON 错误返回 400，超出配置的大小限制返回 413，媒体类型错误返回 415。
@@ -141,6 +141,61 @@ api.Post("/webhook", "Receive event", receiveEvent, routes.StrictJSON(false))
 `Include` 和 `Add` 仅在路由未指定策略时继承父蓝图的设置。严格模式将未知字段映射为 `InvalidJSON`，包括默认匹配规则下的大小写错误和嵌套结构体中的未知字段。缺失字段仍取零值。JSON v2 的显式规则继续生效，`case:ignore` 允许其他拼写，`json:",embed"` 的兜底 map 按值类型接收额外字段。
 
 OpenAPI 对普通请求结构体按绑定策略描述额外字段，严格模式生成 `additionalProperties: false`。兜底 map 的值类型决定额外字段的 Schema。`case:ignore` 字段只公布标签中的标准拼写。手动解码的请求体、替换模型和自定义解码器接管的子树不继承宽松策略。自定义解码器的实际规则可通过 `JSONSchema` 声明。
+
+### JSON 限制与自定义解码
+
+```go
+api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{
+	DisallowUnknownFields: true,
+	ValidateFields:        true,
+	RejectNull:            true,
+	MaxDepth:              12,
+	MaxCollection:         100,
+	MaxStringLength:       4096,
+	MaxKeyLength:          128,
+}))
+api.Post("/items", "Create item", createItem, routes.StrictJSON(false))
+api.Post("/events", "Receive event", receiveEvent,
+	routes.JSONOptions(decoder.JSONOptions{MaxDepth: 8}),
+	routes.JSONDecoder(decodeEvent),
+	routes.JSONBody(routes.SchemaOf[EventInput]("EventInput"), true),
+)
+```
+
+`JSONOptions` 整体替换继承的配置。零值关闭相应限制。负数上限会在注册时 panic，直接调用 `decoder.DecodeJSONBodyWithOptions` 时返回配置错误。选项按声明顺序生效，后续的 `StrictJSON` 或 `DefaultStrictJSON` 只改变未知字段策略。`Include` 和 `Add` 继承缺失的设置，解码器与配置独立继承。
+
+内置解码器将最外层对象或数组计为第一层。每个对象、数组独立计算成员数或元素数。字符串值与键名分别限制 JSON 反转义后的 UTF-8 字节数。`RejectNull` 对所有位置生效，包括忽略的成员和数组元素。强类型请求体本身始终禁止 null。
+
+`ValidateFields` 在每个对象结束时检查必填成员，包括数组和映射中的对象。带 `omitempty` 或 `omitzero` 的字段以及经嵌入指针提升的字段可以省略。零、`false` 和空字符串都是已提供的值。未开启 `RejectNull` 时，指针、接口和 `jsontext.Value` 允许 null，其他字段和集合元素拒绝 null。带自定义解码方法的类型自行处理内部结构。
+
+| 字段 | 可省略 | 仅开启 `ValidateFields` 时允许 null |
+| --- | --- | --- |
+| `Count int` | 否 | 否 |
+| `Count int` 带 `omitzero` | 是 | 否 |
+| `Name *string` | 否 | 是 |
+| `Name *string` 带 `omitempty` | 是 | 是 |
+
+首个缺失字段触发 `InvalidJSON`。在绑定错误映射器中，可通过 JSON Pointer 定位该字段，路径包含数组下标和转义后的映射键。对于 `/items/3/name`，`LastToken()` 返回 `name`。
+
+```go
+if field, ok := errors.AsType[*json.SemanticError](e); ok && errors.Is(field, decoder.ErrMissingField) {
+	return routes.JSONError(400, map[string]string{"missing": string(field.JSONPointer)})
+}
+```
+
+默认配置和仅拒绝未知字段时直接使用 JSON v2。启用额外限制后，Kit 在解码时检查读入的字节并保留原文供错误诊断。目标为零值且没有自定义解码方法的合法请求只需完整解析一次。调用自定义解码方法或更新非零目标前会先检查 token。
+
+绑定失败后，Kit 只复查已收到的字节。其中的重复键或超限错误可能优先于类型不匹配或未知字段。后续上传的错误不会覆盖本次拒绝。字符串和键的解码字节数超过上限时，即使 token 尚未结束也可提前拒绝。使用 `middleware.LimitBody` 限制总字节数。
+
+在 HTTP/1.x 长连接上，上传期间参数或请求体绑定失败时，强类型路由会请求启用全双工，让 `net/http` 在读完剩余请求体前返回 400、413 或 415。响应写入器的包装层需要支持 `EnableFullDuplex` 或通过 `Unwrap` 暴露底层写入器。请通过 `http.Server.ReadTimeout` 限制读取慢速上传的时间，包括返回响应后读取剩余正文的时间。
+
+`DefaultJSONDecoder` 和 `JSONDecoder` 接受 `func(*http.Request, any, decoder.JSONOptions) error`。Kit 先检查参数、请求体是否存在和媒体类型。解码器负责按最终配置解码恰好一个 JSON 值。目标参数是请求体指针的地址。遇到 JSON null 时，保持该指针为 nil。混合绑定使用只包含 JSON 字段的动态结构体。调用 `decoder.DecodeJSONBodyWithOptions(r, dst, opts)` 可复用内置检查。包装错误时需保留请求取消和超限原因。
+
+即使关闭 `ValidateFields`，OpenAPI 仍会推导必填成员。对内置解码器推导的请求模型，OpenAPI 会应用 `maxItems`、`maxProperties` 和非空约束。显式 `jsonschema:"nullable"` 与 `ValidateFields` 或 `RejectNull` 冲突时，生成失败。嵌套深度和字节上限不会转换为字符长度约束。替换解码器后，由应用使用 `JSONBody`、`JSONSchema` 或 `JSONSchemaAlias` 描述实际传输格式。文档选项不改变绑定行为。
+
+### 强类型返回值
+
+JSON v2 仅使用 `omitempty` 时仍输出数值零和 false。普通数值和布尔字段使用 `omitzero` 可省略这些值，并将响应字段标为可选。
 
 用 `struct{}` 表示空输入或空输出。请求类型为 `struct{}` 时无需绑定参数。响应类型为 `struct{}` 时成功默认返回 204 空响应，其他类型默认返回 200 JSON。OpenAPI 使用相同的状态码和响应体。
 
@@ -176,13 +231,38 @@ if errors.Is(err, ErrItemNotFound) {
 
 需要自定义 JSON 错误体时使用 `routes.JSONError`。例如，在处理函数中返回 `itemResponse{}, routes.JSONError(409, conflict{Detail: "条目重复", Result: item})`，并在端点声明 `routes.JSONResponse(409, "Conflict", routes.SchemaOf[conflict](""))`。传入的响应体会直接发送给客户端，只应包含公开数据。
 
-两种错误用 `%w` 包装后都保留原始状态码和响应体，包装信息不会发送给客户端。普通错误、超出 400–599 的错误状态码和响应编码失败均返回 500 `internal_error`。
+两种错误用 `%w` 包装后都保留原始状态码和响应体，包装信息不会发送给客户端。默认情况下，普通错误、超出 400–599 的错误状态码和响应编码失败均返回 500 `internal_error`。
 
 请求取消后，处理函数可直接返回 `ctx.Err()` 或用 `%w` 包装它。请求上下文和返回错误都表示 `context.Canceled` 时，Kit 不写入响应，并丢弃暂存的响应头和 Cookie。仅取消业务子上下文时，直接返回该错误仍会得到 500。显式的 `routes.Error` 或 `routes.JSONError` 优先，`context.DeadlineExceeded` 未显式映射时仍返回 500。
 
 强类型端点自动在 OpenAPI 中声明 `4XX` 和 `5XX`，共用 `response.ErrorResponse` 结构。上例的 404 默认由 `4XX` 覆盖。要在文档中单独列出 404，可添加 `routes.JSONResponse(http.StatusNotFound, "Item not found", routes.SchemaOf[response.ErrorResponse](""))`。具体状态码优先于范围，文档选项不改变实际响应。
 
 对于强类型 HEAD 端点，OpenAPI 保留响应描述和响应头，省略所有响应体，包括显式声明的响应体。
+
+### 应用错误
+
+```go
+type Problem struct {
+	Code      string `json:"code"`
+	RequestID string `json:"request_id"`
+}
+
+api := routes.NewBlueprint(
+	routes.DefaultMiddleware(middleware.RequestID),
+	routes.DefaultErrorSchema(routes.SchemaOf[Problem]("Problem")),
+	routes.DefaultErrorMapper(func(r *http.Request, err error) error {
+		id := middleware.RequestIDFromContext(r.Context())
+		if errors.Is(err, ErrConflict) {
+			return routes.JSONError(409, Problem{"conflict", id})
+		}
+		return routes.JSONError(500, Problem{"internal_error", id})
+	}),
+)
+```
+
+端点通过 `MapError` 和 `ErrorSchema` 覆盖默认值。显式 HTTP 错误保留状态码和响应体。映射器接收其他业务错误，结果或错误响应编码失败时接收 `*routes.EncodingError`，可通过 `errors.AsType` 检查原因。返回 nil 或无法识别的错误时发送内置 500。若编码失败的替代响应也无法编码，Kit 直接发送固定 500。响应提交后的写入错误无法重新映射。
+
+错误模型适用于自动声明的 `4XX`、`5XX`、400、413、415 和 500，显式声明优先。模型只影响文档。要统一错误信封，还应配置下文的绑定错误映射，以及直接写入响应的中间件和认证处理函数。
 
 ### 请求绑定错误
 
@@ -208,6 +288,8 @@ api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
 ```
 
 `BindingError` 实现 `error`，可用 `errors.Is` 和 `errors.AsType` 检查底层错误。`Err` 可能为 nil，也可能包含敏感输入。查询串格式错误或请求体出错时 `Name` 为空。`Source` 使用 `BindingSource`，OpenAPI 的 `Parameter.In` 使用 `ParameterLocation`。
+
+对 `InvalidJSON` 可检查 `*jsontext.SyntacticError`、JSON v2 的 `json.ErrUnknownName`，或 `decoder` 包中的 `ErrNull`、`ErrMaxDepth`、`ErrMaxCollection`、`ErrMaxStringLength` 和 `ErrMaxKeyLength`。后五种错误也匹配 `decoder.ErrInvalidJSON`。解码前发现请求体缺失时，底层错误为 nil。`*http.MaxBytesError` 和 `decoder.ErrBodyTooLarge` 都映射为 `BodyTooLarge`。
 
 | 错误类别 `Kind` | 来源 `Source` | 内置响应 |
 |---|---|---|
@@ -259,7 +341,7 @@ api.Put("/items/{id}", "Update item", putItem,
 )
 ```
 
-`routes.JSONResponse` 会覆盖同一状态码的已有声明。如果处理函数和 Kit 都可能返回 500，声明的模型需同时涵盖业务结果和编码失败时 Kit 返回的 `response.ErrorResponse`。
+`routes.JSONResponse` 会覆盖同一状态码的已有声明。如果多条路径都可能返回 500，声明的模型需涵盖所有可能的响应体，包括可能出现的兜底 `response.ErrorResponse`。
 
 - `h.Request` 是经过中间件处理的请求。进入处理函数时，标签绑定已读取声明的 JSON 请求体。
 - `h.SetStatus(code)` 接受 200–599，超出范围会 panic。多次调用以最后一次为准。返回的错误为 nil 时，4xx、5xx 也会发送业务 JSON。动态选择 204、205 或 304 时允许任意返回类型，直接丢弃返回值并跳过编码。HEAD 沿用 GET 的编码和错误处理逻辑，HTTP 服务器会省略响应体。
@@ -284,7 +366,7 @@ api.Add(routes.Route{
 
 `Blueprint.Routes()` 和 `RoutesAt()` 返回独立的路由副本。挂载时固定强类型配置。之后对副本应用 `routes.SuccessStatus` 或 `routes.MapBindingError` 不影响原蓝图或已挂载的处理函数。应用提供的闭包和中间件仍共享其自身状态。
 
-`Route.Responses` 保存显式声明和默认错误响应。使用 `responses, err := route.ResolvedResponses()` 获取完整契约副本，其中包含推导的成功响应，强类型 HEAD 省略响应体。先完成配置，再将同一份路由交给挂载和 OpenAPI 生成。两者都会拒绝与默认成功状态码冲突的空响应或响应体。
+`Route.Responses` 只保存显式声明。使用 `responses, err := route.ResolvedResponses()` 获取完整契约副本。强类型路由会补齐未声明的成功和错误响应，HEAD 省略所有响应体。先完成配置，再将同一份路由交给挂载和 OpenAPI 生成。两者都会拒绝与默认成功状态码冲突的空响应或响应体。
 
 在启动阶段完成 Blueprint 构建和挂载，开始服务后不再修改路由或中间件配置。同一个 Blueprint 可以挂载到不同前缀，每次挂载的参数绑定相互独立。异步任务应显式接收需要的参数值，不要在路由返回后访问 chi 的路由 context 或继续使用 `ResponseWriter`。
 
@@ -369,26 +451,20 @@ JSON v2 默认将 `[N]byte` 编码为 Base64 字符串。OpenAPI 用 `type: stri
 
 声明独立 `$id` 的自定义 Schema 保留自己的 `$defs` 和 `$dynamicRef`。OpenAPI 加载器会按整份文档解析以 `#` 开头的 `$ref`，因此生成器在独立 Schema 内拒绝这类引用。可以内联被引用的 Schema，或不声明独立 `$id`，改用文档级组件。
 
-指针类型允许 JSON `null`。例如，`Name *string` 可以是必填字段，同时允许值为 `null`。使用 `omitempty` 或 `omitzero` 将字段标为可选。显式声明 `jsonschema:"nullable"` 也允许 `null`。如果 `JSONSchemaProperty(name string) any` 返回非 nil 值，属性的 schema 和可空性由该值的类型决定。嵌入字段使用声明该字段的结构体上的方法。
+字段是否必填与能否为 null 相互独立。普通 `Name *string` 必填且允许 null。加上 `omitempty` 或 `omitzero` 后字段可选。请求仍允许 null，除非策略禁止。响应中的 `omitempty` 省略 JSON null，`omitzero` 省略 nil 指针。对于带 `omitzero` 的 `**string`，外层指针非 nil 时，内层 nil 仍可编码为 null。显式 `jsonschema:"nullable"` 允许 null。如果 `JSONSchemaProperty(name string) any` 返回非 nil 值，属性的 Schema 由该值的类型决定。嵌入字段使用声明该字段的结构体上的方法。不同请求约束可能生成独立的具名组件。
 
-用 `JSONSchemaAlias() any` 声明编码后的类型，嵌套使用时也生效。别名链必须终止于具体类型。循环别名或返回无类型的 nil 会使生成失败。比如，编码为十进制字符串的数量类型可返回 `""`。schema 生成器对 `json:",embed"`、字段遮蔽或嵌入指针为 nil 的处理可能与 JSON v2 不同。字段集合固定时，可返回与实际 JSON 对象一致的扁平结构体。
+OpenAPI 按实际可见的 JSON 字段展开嵌入结构体。嵌入指针为 nil 时，其下的字段可以全部省略。对于标有 `json:",embed"` 的具名字段，在外层对象上实现 `JSONSchemaExtend` 来定制展开后的 Schema。
+
+用 `JSONSchemaAlias() any` 声明编码后的类型，嵌套使用时也生效。别名链必须终止于具体类型。循环别名或返回无类型的 nil 会使生成失败。比如，编码为十进制字符串的数量类型可返回 `""`。自定义编码改变输出字段时，可用别名描述实际的 JSON 对象。
 
 ```go
-type Item struct {
-	Info Details `json:",embed"`
-	Name string  `json:"name"`
+type Quantity uint64
+
+func (q Quantity) MarshalJSON() ([]byte, error) {
+	return json.Marshal(strconv.FormatUint(uint64(q), 10))
 }
 
-type Details struct {
-	ID int64 `json:"id"`
-}
-
-func (Item) JSONSchemaAlias() any {
-	return struct {
-		ID   int64  `json:"id"`
-		Name string `json:"name"`
-	}{}
-}
+func (Quantity) JSONSchemaAlias() any { return "" }
 ```
 
 该方法只描述 schema 类型，不改变 JSON 编码，也不执行运行时验证。生成的 schema 应以真实编码后的 payload 校验，尤其是使用自定义 marshaler 时。

@@ -55,8 +55,8 @@ type Route struct {
 	OperationID string
 	Parameters  []Parameter
 	RequestBody *RequestBody
-	// Responses contains declarations and default errors. Use ResolvedResponses for the full contract.
-	// Responses 包含显式声明和默认错误响应。完整契约由 ResolvedResponses 返回。
+	// Responses contains explicit declarations. Use ResolvedResponses for the full contract.
+	// Responses 只包含显式声明。完整契约由 ResolvedResponses 返回。
 	Responses map[string]Response
 	Security  []SecurityRequirement
 }

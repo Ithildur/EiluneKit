@@ -126,10 +126,6 @@ func parameterTag(f reflect.StructField, inBody bool) (Parameter, error) {
 				return param, fmt.Errorf("invalid header name %q", name)
 			}
 			name = http.CanonicalHeaderKey(name)
-			switch name {
-			case "Accept", "Authorization", "Content-Type":
-				return param, fmt.Errorf("read the OpenAPI reserved header %s from routes.HTTP(ctx).Request.Header", name)
-			}
 		}
 		param = Parameter{Name: name, In: source, Required: source == ParameterPath || option == "required"}
 	}
@@ -257,7 +253,7 @@ func (f *parameterBinding) read(r *http.Request, query url.Values, dst reflect.V
 	return nil
 }
 
-func (b *binder) bind[T any](r *http.Request, req T, cfg typedOptions) (T, *BindingError) {
+func (b *binder) bind[T any](r *http.Request, req T, policy jsonPolicy) (T, *BindingError) {
 	if len(b.params) != 0 {
 		if failure := b.bindParameters(r, reflect.ValueOf(&req).Elem()); failure != nil {
 			return req, failure
@@ -274,16 +270,15 @@ func (b *binder) bind[T any](r *http.Request, req T, cfg typedOptions) (T, *Bind
 	}
 	// Decode through a pointer so JSON null cannot become a zero-valued request.
 	// 通过指针解码，避免把 JSON null 当成零值请求。
-	opts := decoder.JSONOptions{DisallowUnknownFields: cfg.rejectUnknown()}
 	if b.bodyFields == nil {
 		var body *T
-		if err := decoder.DecodeJSONBodyWithOptions(r, &body, opts); err != nil || body == nil {
+		if err := policy.decodeBody(r, &body); err != nil || body == nil {
 			return req, bodyError(err)
 		}
 		return *body, nil
 	}
 	value := reflect.New(b.bodyPtrType)
-	if err := decoder.DecodeJSONBodyWithOptions(r, value.Interface(), opts); err != nil || value.Elem().IsNil() {
+	if err := policy.decodeBody(r, value.Interface()); err != nil || value.Elem().IsNil() {
 		return req, bodyError(err)
 	}
 	body := value.Elem().Elem()
@@ -296,7 +291,9 @@ func (b *binder) bind[T any](r *http.Request, req T, cfg typedOptions) (T, *Bind
 
 func bodyError(err error) *BindingError {
 	kind := InvalidJSON
-	if errors.Is(err, decoder.ErrBodyTooLarge) {
+	if err == nil {
+		err = decoder.ErrNull
+	} else if _, ok := errors.AsType[*http.MaxBytesError](err); ok || errors.Is(err, decoder.ErrBodyTooLarge) {
 		kind = BodyTooLarge
 	}
 	return &BindingError{Kind: kind, Source: SourceBody, Err: err}

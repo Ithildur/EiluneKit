@@ -6,6 +6,11 @@
 
 #### Upgrading from v0.5.x
 
+- Binding an `Accept`, `Authorization` or `Content-Type` header no longer panics during typed route registration. OpenAPI generation still rejects these names as header parameters. For documented routes, read them from the HTTP request and describe media types or security schemes separately.
+- Use keyed `decoder.JSONOptions` literals. Typed JSON null bodies now carry `decoder.ErrNull` as the cause of `InvalidJSON`. A missing body detected before decoding still has a nil cause.
+- With extra JSON limits, a failed binding only checks bytes already received. If a request contains multiple errors, a violation in a later chunk no longer overrides a known binding failure. Streaming into an initially zero destination without custom decoding methods clears partial results on failure.
+- Regenerate OpenAPI clients for optional pointer responses. Omitted nil pointers no longer imply a nullable response field. Ordinary boolean and numeric response fields with only `omitempty` are required under JSON v2. Request and response components can now differ even in strict mode. Assign distinct explicit component names when their definitions differ.
+- Move object-wide `JSONSchemaExtend` customizations from named fields tagged `json:",embed"` to the containing object. Only the fields visible in JSON contribute to the flattened schema. Field tags and `JSONSchemaProperty` still belong to the declaring type.
 - OpenAPI generation rejects fragment-only `$ref` values inside a custom schema with its own `$id`. The loader could otherwise resolve them against an unrelated global component. Use document-level components or inline the referenced schema.
 - OpenAPI compares same-named components using their JSON definitions. Different number spellings such as `1` and `1.0`, or an omitted field versus an explicit empty list such as `required: []`, now conflict. Emit the same definition or give the components distinct names.
 - OpenAPI now allows additional properties in inferred JSON requests that ignore unknown fields. Use `routes.DefaultStrictJSON(true)` to reject them. If a loose request and a closed response used the same explicit component name, generation fails until you give the two schemas distinct names such as `ItemInput` and `Item`. Regenerate clients for shared models and automatically disambiguated names.
@@ -13,7 +18,7 @@
 - `routes.BlueprintLegacy`, `NewBlueprintLegacy` and the `routes.HandlerFunc` constraint have been removed. Use `routes.NewBlueprint()` with `func(context.Context, Req) (Resp, error)` and named `path` fields. For direct HTTP access, use `Blueprint.Add` with `Route.Handler` and read path values with `r.PathValue(name)`.
 - Replace `routes.Status` with `routes.SuccessStatus` for the default 2xx response. Use `routes.HTTP(ctx).SetStatus` for a per-request override, including 3xx–5xx responses. A custom route option must preserve the typed handler. Use `routes.Use` to wrap it with middleware. When upgrading from v0.5.0 or v0.5.1, also check the [v0.5.2 response changes](#v052---2026-12-23).
 - Replace `BindingFailure` and `BindingFailureKind` with `BindingError` and `BindingErrorKind`. Keep using `DefaultBindingErrorMapper` and `MapBindingError`. Compare `BindingError.Source` with `SourcePath`, `SourceQuery`, `SourceHeader` or `SourceBody`. The body source string changes from `"json"` to `"body"`. OpenAPI parameters still use `ParameterLocation`.
-- `Route.Responses` holds declarations and default errors. Use `responses, err := route.ResolvedResponses()` to include the inferred success response and omit bodies on typed HEAD responses. Mounting and OpenAPI generation reject conflicting body declarations on edited typed routes.
+- `Route.Responses` holds only explicit declarations. Use `responses, err := route.ResolvedResponses()` to include inferred success and error responses and omit bodies on typed HEAD responses. Replace loops that edit automatic errors with `routes.DefaultErrorSchema` or `routes.ErrorSchema`. Explicit declarations take precedence even when set directly in the map. Mounting and OpenAPI generation reject conflicting body declarations on edited typed routes.
 - Undeclared named prefix parameters now default to required strings, including on typed routes. Bind them with `path` tags for conversion or validation. Named endpoint parameters read outside the request model must be declared with `routes.Parameters`.
 - Top-level `min` and `max` tags now constrain numeric path, query and header parameters before body decoding. Registration panics for unsupported fields, invalid or reversed bounds and explicit defaults outside the range. Remove unrelated tags and use keyed `routes.Parameter` literals.
 - Inferred parameter schemas use the underlying scalar type even when a named type defines JSON schema hooks. Move numeric bounds to `min` and `max` and regenerate clients. JSON bodies and explicit schemas retain their hooks.
@@ -37,6 +42,9 @@
 
 ### Added
 
+- Enable `decoder.JSONOptions.ValidateFields` to check required JSON members and reject null for non-nullable fields and collection elements. Match `decoder.ErrMissingField` and read `json.SemanticError.JSONPointer` to locate a missing field.
+- Set typed JSON limits with `routes.DefaultJSONOptions` and `routes.JSONOptions`, or supply a decoder with `DefaultJSONDecoder` and `JSONDecoder`. Inspect null, depth, collection and byte-limit failures through the binding error chain. OpenAPI reflects non-null and collection constraints on inferred inputs.
+- Map ordinary typed handler errors and JSON encoding failures with `routes.DefaultErrorMapper` and `routes.MapError`. Use `DefaultErrorSchema` and `ErrorSchema` to describe automatic error responses.
 - Use `routes.DefaultStrictJSON` and `routes.StrictJSON` to control unknown JSON fields on typed endpoints. Strict binding reports `InvalidJSON` through the existing binding error mapper.
 - Query and header parameters accept single pointers to supported scalars and UUIDs. An omitted optional parameter without a default stays nil. Each request owns its pointer values.
 - Return `routes.JSONError(status, body)` from a typed handler or binding error mapper to send a custom JSON error. Declare its schema separately with `routes.JSONResponse`.
@@ -44,8 +52,15 @@
 - `routes.HTTP(ctx)` returns an exported `*routes.HTTPState`. Set pending headers, cookies and a final status from 200 through 599. Dynamic 204, 205 and 304 discard the result. Declare additional JSON or empty responses explicitly.
 - `authhttp.RateLimitOptions.WithClientIPDefaults` copies login rate-limit settings and fills missing trusted proxies and client IP headers.
 
+### Changed
+
+- Typed JSON requests with extra limits check incoming bytes during decoding. Ordinary valid requests avoid a separate token pass. String and key limits can reject an upload before the closing quote arrives.
+
 ### Fixed
 
+- Typed routes can reject invalid parameters, invalid JSON, oversized bodies and unsupported media types before the upload finishes on HTTP/1.x keep-alive connections when the response writer supports full duplex.
+- OpenAPI respects JSON field shadowing, preserves explicit keys that match an embedded Go field name and allows all descendants of a nil embedded pointer to be omitted.
+- OpenAPI applies inferred null and collection limits to `jsontext.Value` request fields and distinguishes input and output components for aliases of raw JSON.
 - OpenAPI preserves local `$defs` and `$dynamicRef` values in custom schemas that declare their own `$id`.
 - OpenAPI preserves large integers in JSON schemas and leaves literal `$ref` fields in enum values, defaults, constants and examples unchanged.
 - OpenAPI distinguishes automatically named components from packages with the same directory name, including types nested in a single model. Explicit names take precedence.

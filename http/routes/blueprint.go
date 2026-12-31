@@ -19,12 +19,14 @@ type Blueprint struct {
 type BlueprintOption func(*routeDefaults)
 
 type routeDefaults struct {
+	jsonPolicy
 	tags            []string
 	auth            AuthRequirement
 	hasAuth         bool
 	middleware      []Middleware
 	mapBindingError BindingErrorMapper
-	strictJSON      *bool
+	mapError        ErrorMapper
+	errorSchema     SchemaRef
 }
 
 // DefaultTags prepends tags to routes added to a Blueprint.
@@ -154,12 +156,16 @@ func (b *Blueprint) withDefaults(route Route) Route {
 	if len(b.defaults.middleware) > 0 {
 		route.Middleware = slices.Concat(b.defaults.middleware, route.Middleware)
 	}
-	if h, ok := route.Handler.(typedHandler); ok && (b.defaults.mapBindingError != nil || b.defaults.strictJSON != nil) {
+	if h, ok := route.Handler.(typedHandler); ok {
 		if h.mapBindingError == nil {
 			h.mapBindingError = b.defaults.mapBindingError
 		}
-		if h.strictJSON == nil {
-			h.strictJSON = b.defaults.strictJSON
+		h.inheritJSON(b.defaults.jsonPolicy)
+		if h.mapError == nil {
+			h.mapError = b.defaults.mapError
+		}
+		if h.errorSchema.Type == nil {
+			h.errorSchema = b.defaults.errorSchema
 		}
 		route.Handler = h
 	}

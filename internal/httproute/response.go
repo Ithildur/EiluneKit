@@ -42,20 +42,18 @@ func ResponseKeyForbidsBody(key string) bool {
 	return key == "1XX" || err == nil && StatusForbidsBody(status)
 }
 
-// WriteJSON commits pending headers only after encoding succeeds or the status omits the body.
-// WriteJSON 仅在编码成功或状态码禁止响应体时提交暂存响应头。
-func WriteJSON(w http.ResponseWriter, status int, v any, pending http.Header) {
+// WriteJSON returns encoding errors before changing headers or committing the response.
+// WriteJSON 在修改响应头、提交响应之前返回编码错误。
+func WriteJSON(w http.ResponseWriter, status int, v any, pending http.Header) error {
 	header := w.Header()
 	var payload []byte
 	if !StatusForbidsBody(status) {
-		header.Set("Content-Type", "application/json; charset=utf-8")
 		var err error
 		payload, err = json.Marshal(v)
 		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"code":"internal_error","message":"internal server error"}`))
-			return
+			return err
 		}
+		header.Set("Content-Type", "application/json; charset=utf-8")
 	}
 	for name, values := range pending {
 		if name == "Set-Cookie" {
@@ -71,4 +69,13 @@ func WriteJSON(w http.ResponseWriter, status int, v any, pending http.Header) {
 	if payload != nil {
 		_, _ = w.Write(payload)
 	}
+	return nil
+}
+
+// WriteInternalError sends the fixed fallback without invoking an encoder.
+// WriteInternalError 直接发送固定的兜底响应，不调用编码器。
+func WriteInternalError(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = w.Write([]byte(`{"code":"internal_error","message":"internal server error"}`))
 }

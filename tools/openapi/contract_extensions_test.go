@@ -23,6 +23,29 @@ type userAlias string
 
 func (userAlias) JSONSchemaAlias() any { return users.Result{} }
 
+type pair[T any] struct {
+	Left  *T `json:"left"`
+	Right *T `json:"right"`
+}
+
+func BenchmarkSharedRequestSchemas(b *testing.B) {
+	type four = pair[pair[pair[pair[string]]]]
+	type eight = pair[pair[pair[pair[four]]]]
+	type twelve = pair[pair[pair[pair[eight]]]]
+	api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+	api.Post("/", "", func(context.Context, twelve) (struct{}, error) {
+		return struct{}{}, nil
+	}, routes.OperationID("pair"))
+	list := api.Routes()
+	opts := openapi.Options{Title: "Shared requests", Version: "1"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := openapi.Generate(list, opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 type namedRefs struct {
 	Item users.Result `json:"item"`
 }
@@ -32,12 +55,23 @@ func (namedRefs) JSONSchemaExtend(s *jsonschema.Schema) {
 	s.Properties.Set("default", &jsonschema.Schema{AnyOf: []*jsonschema.Schema{{Ref: "#/$defs/type0"}}})
 }
 
+type tree struct {
+	Users  []userAlias              `json:"users"`
+	Orders map[string]orders.Result `json:"orders"`
+	Next   *tree                    `json:"next,omitempty"`
+	Branch struct {
+		Detail users.Result `json:",embed"`
+		Parent *tree        `json:"parent,omitempty"`
+	} `json:"branch"`
+}
+
+func (tree) JSONSchemaExtend(s *jsonschema.Schema) {
+	branch, _ := s.Properties.Get("branch")
+	id, _ := branch.Properties.Get("id")
+	id.Description = "Branch ID"
+}
+
 func TestComponentNames(t *testing.T) {
-	type tree struct {
-		Users  []userAlias              `json:"users"`
-		Orders map[string]orders.Result `json:"orders"`
-		Next   *tree                    `json:"next,omitempty"`
-	}
 	route := routes.Route{Method: "GET", Path: "/tree", OperationID: "tree"}
 	routes.JSONResponse(200, "Tree", routes.SchemaOf[tree](""))(&route)
 	other := routes.Route{Method: "GET", Path: "/user", OperationID: "user"}
@@ -76,9 +110,13 @@ func TestComponentNames(t *testing.T) {
 		s := doc.Paths.Value("/tree").Get.Responses.Status(200).Value.Content["application/json"].Schema
 		fields := s.Value.Properties
 		user := doc.Paths.Value("/user").Get.Responses.Status(200).Value.Content["application/json"].Schema
+		branch := fields["branch"].Value.Properties
+		if branch["parent"].Ref != s.Ref || branch["id"].Value.Description != "Branch ID" {
+			t.Fatal("anonymous object lost its recursive reference or field description")
+		}
 		if user.Ref != "#/components/schemas/users.api.id.Result" || fields["users"].Value.Items.Ref != user.Ref ||
 			fields["orders"].Value.AdditionalProperties.Schema.Ref != "#/components/schemas/orders.api.id.Result" ||
-			fields["next"].Value.AnyOf[0].Ref != s.Ref {
+			fields["next"].Ref != s.Ref || fields["next"].Value.VisitJSON(nil) == nil {
 			t.Fatalf("incorrect nested references: %v", doc.Components.Schemas)
 		}
 		slices.Reverse(list)

@@ -24,7 +24,9 @@ type ErrorResponse struct {
 //
 //	response.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 func WriteJSON(w http.ResponseWriter, status int, v any) {
-	httproute.WriteJSON(w, status, v, nil)
+	if err := httproute.WriteJSON(w, status, v, nil); err != nil {
+		httproute.WriteInternalError(w)
+	}
 }
 
 // WriteJSONError writes ErrorResponse as JSON.

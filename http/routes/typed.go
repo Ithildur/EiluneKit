@@ -12,20 +12,22 @@ import (
 
 	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/internal/httproute"
+	"github.com/Ithildur/EiluneKit/internal/jsonmodel"
 )
 
 // Error returns an error that exposes code and message to the client of a typed endpoint.
-// Wrapping with %w preserves the response. Statuses outside 400–599 produce an internal error.
+// Wrapping with %w preserves the response. Invalid statuses return an ordinary error.
 // Error 返回可将 code 和 message 发送给客户端的强类型端点错误。
-// 使用 %w 包装后仍保留原响应。状态码超出 400–599 时按内部错误处理。
+// 使用 %w 包装后仍保留原响应。状态码超出 400–599 时返回普通错误。
 func Error(status int, code, message string) error {
 	return httpError(status, message, response.ErrorResponse{Code: code, Message: message})
 }
 
 // JSONError returns an explicit 400–599 response with a public JSON body.
-// Wrapping with %w preserves the response. Invalid statuses and encoding failures produce a 500.
+// Wrapping with %w preserves the response. Invalid statuses and encoding failures
+// go to the error mapper and default to 500.
 // JSONError 返回带公开 JSON 响应体的 400–599 错误。使用 %w 包装仍保留响应。
-// 状态码无效或编码失败时返回 500。
+// 状态码无效或编码失败时交由错误映射器处理，默认返回 500。
 func JSONError(status int, body any) error {
 	return httpError(status, http.StatusText(status), body)
 }
@@ -37,17 +39,9 @@ func httpError(status int, message string, body any) error {
 	return &httproute.Error{Status: status, Message: message, Body: body}
 }
 
-func writeHandlerError(w http.ResponseWriter, err error) {
-	if e, ok := errors.AsType[*httproute.Error](err); ok {
-		response.WriteJSON(w, e.Status, e.Body)
-		return
-	}
-	response.WriteJSONError(w, http.StatusInternalServerError, "internal_error", "internal server error")
-}
-
-// SuccessStatus sets the default 2xx status for HTTP and OpenAPI.
+// SuccessStatus sets the default 2xx status for a typed response.
 // It panics for raw handlers or non-2xx codes. Status 204 or 205 requires a struct{} result.
-// SuccessStatus 设置 HTTP 和 OpenAPI 的默认 2xx 状态码。
+// SuccessStatus 设置强类型响应的默认 2xx 状态码。
 // 用于原生处理函数或指定非 2xx 状态码时 panic。204 和 205 要求返回 struct{}。
 func SuccessStatus(status int) RouteOption {
 	return func(r *Route) {
@@ -72,29 +66,37 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 	if fn == nil {
 		panic("routes: nil handler function")
 	}
-	route := Route{Method: method, Path: path, Summary: summary}
+	route := Route{Method: method, Path: path, Summary: summary, Responses: make(map[string]Response)}
 	var defaults Req
 	input, err := compileBinder(&route, reflect.ValueOf(&defaults).Elem())
 	if err != nil {
 		panic(fmt.Sprintf("routes: %s %s: %v", method, path, err))
 	}
 	result := reflect.TypeFor[Resp]()
-	if err := checkJSONModel(result, httproute.HasJSONEncoder); err != nil {
+	if err := checkJSONModel(result, jsonmodel.HasEncoder); err != nil {
 		panic(fmt.Sprintf("routes: %s %s: response: %v", method, path, err))
 	}
-	route.addErrorResponses(&input)
-	handler := typedHandler{paths: input.paths, responseType: result, status: http.StatusOK}
-	if input.bodyPtrType != nil && !httproute.HasJSONDecoder(reflect.Zero(input.bodyPtrType).Interface()) {
+	handler := typedHandler{
+		paths: input.paths, responseType: result, status: http.StatusOK,
+		hasParams: len(input.params) != 0,
+	}
+	if input.bodyPtrType != nil {
 		handler.bodyType = input.bodyPtrType.Elem()
 	}
 	if result == reflect.TypeFor[struct{}]() {
 		handler.status = http.StatusNoContent
 	}
 	handler.serve = func(w http.ResponseWriter, r *http.Request, cfg typedOptions) error {
-		req, failure := input.bind(r, defaults, cfg)
+		req, failure := input.bind(r, defaults, cfg.jsonPolicy)
 		if failure != nil {
 			if httproute.RequestCanceled(r.Context(), failure.Err) {
 				return nil
+			}
+			if r.ProtoMajor == 1 && !r.Close && httproute.HasBody(r) {
+				// Let net/http send the rejection before draining a stalled upload.
+				// Writers without full-duplex support keep their normal behavior.
+				// 允许 net/http 在排空停滞的上传前发送错误。不支持全双工的写入器保持原有行为。
+				_ = http.NewResponseController(w).EnableFullDuplex()
 			}
 			return failure.mapError(r, cfg.mapBindingError)
 		}
@@ -104,9 +106,15 @@ func (b *Blueprint) Handle[Req, Resp any](method, path, summary string, fn func(
 			if httproute.RequestCanceled(ctx, err) {
 				return nil
 			}
-			return err
+			if cfg.mapError == nil {
+				return err
+			}
+			if _, explicit := errors.AsType[*httproute.Error](err); explicit {
+				return err
+			}
+			return cmp.Or(cfg.mapError(r, err), err)
 		}
-		httproute.WriteJSON(w, ctx.status, out, ctx.header)
+		cfg.writeJSON(w, r, ctx.status, out, ctx.header)
 		return nil
 	}
 	route.Handler = handler
@@ -150,8 +158,8 @@ func (r Route) isHead() bool {
 }
 
 // ResolvedResponses returns an independent response contract, including the
-// inferred success response. Typed HEAD responses omit all bodies.
-// ResolvedResponses 返回独立的响应契约，包含推导的成功响应。
+// inferred success and error responses. Typed HEAD responses omit all bodies.
+// ResolvedResponses 返回独立的响应契约，包含推导的成功和错误响应。
 // 强类型 HEAD 响应省略所有响应体。
 func (r Route) ResolvedResponses() (map[string]Response, error) {
 	h, typed := r.Handler.(typedHandler)
@@ -165,6 +173,7 @@ func (r Route) ResolvedResponses() (map[string]Response, error) {
 	if out == nil {
 		out = make(map[string]Response)
 	}
+	h.addErrorResponses(out)
 	code := strconv.Itoa(h.status)
 	if _, ok := out[code]; !ok {
 		resp := Response{Description: cmp.Or(http.StatusText(h.status), "Success")}
@@ -182,21 +191,23 @@ func (r Route) ResolvedResponses() (map[string]Response, error) {
 	return out, nil
 }
 
-func (r *Route) addErrorResponses(input *binder) {
-	schema := SchemaOf[response.ErrorResponse]("")
-	content := Content{jsonMediaType: schema}
-	Respond("4XX", Response{Description: "Client error", Content: content})(r)
-	Respond("5XX", Response{Description: "Server error", Content: content})(r)
-	add := func(status int) {
-		JSONResponse(status, http.StatusText(status), schema)(r)
+func (h typedHandler) addErrorResponses(out map[string]Response) {
+	schema := cmp.Or(h.errorSchema, SchemaOf[response.ErrorResponse](""))
+	add := func(code, description string) {
+		if _, declared := out[code]; !declared {
+			out[code] = Response{Description: description, Content: Content{jsonMediaType: schema}}
+		}
 	}
-	add(http.StatusInternalServerError)
-	if input.bodyPtrType != nil || len(input.params) != 0 {
-		add(http.StatusBadRequest)
+	add("4XX", "Client error")
+	add("5XX", "Server error")
+	status := func(code int) { add(strconv.Itoa(code), http.StatusText(code)) }
+	status(http.StatusInternalServerError)
+	if h.bodyType != nil || h.hasParams {
+		status(http.StatusBadRequest)
 	}
-	if input.bodyPtrType != nil {
-		add(http.StatusRequestEntityTooLarge)
-		add(http.StatusUnsupportedMediaType)
+	if h.bodyType != nil {
+		status(http.StatusRequestEntityTooLarge)
+		status(http.StatusUnsupportedMediaType)
 	}
 }
 
@@ -234,6 +245,8 @@ func (b *Blueprint) Delete[Req, Resp any](path, summary string, fn func(context.
 // 选项替换 Route.Handler 中的值，已挂载的副本保留原配置。
 type typedHandler struct {
 	typedOptions
+	errorSchema  SchemaRef
+	hasParams    bool
 	paths        []string
 	serve        func(http.ResponseWriter, *http.Request, typedOptions) error
 	bodyType     reflect.Type
@@ -241,14 +254,19 @@ type typedHandler struct {
 }
 
 type typedOptions struct {
+	jsonPolicy
 	status          int
-	strictJSON      *bool
+	mapError        ErrorMapper
 	mapBindingError BindingErrorMapper
 }
 
 func (h typedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := h.serve(w, r, h.typedOptions); err != nil {
-		writeHandlerError(w, err)
+		if e, ok := errors.AsType[*httproute.Error](err); ok {
+			h.writeJSON(w, r, e.Status, e.Body, nil)
+		} else {
+			httproute.WriteInternalError(w)
+		}
 	}
 }
 

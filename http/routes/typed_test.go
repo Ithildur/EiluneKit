@@ -113,6 +113,31 @@ func TestTypedRequest(t *testing.T) {
 	}
 }
 
+func TestTypedRequestHeaders(t *testing.T) {
+	type input struct {
+		Accept string `header:"Accept"`
+		Token  string `header:"authorization,required"`
+		Type   string `header:"Content-Type"`
+		ID     int    `json:"id"`
+	}
+	api := routes.NewBlueprint()
+	api.Post("/", "", func(_ context.Context, req input) (struct{}, error) {
+		if req.Accept != "text/plain" || req.Token != "Bearer test" || req.Type != "application/json" || req.ID != 42 {
+			t.Fatalf("unexpected input: %+v", req)
+		}
+		return struct{}{}, nil
+	})
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"id":42}`))
+	req.Header.Set("Accept", "text/plain")
+	req.Header.Set("Authorization", "Bearer test")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mustHandler(t, api.Routes()).ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+}
+
 func TestBindingErrorMapping(t *testing.T) {
 	child := routes.NewBlueprint(routes.DefaultMiddleware(middleware.LimitBody(8)))
 	child.Put("/{tenant}/{id}", "", func(context.Context, updateRequest) (struct{}, error) {
@@ -232,11 +257,17 @@ func TestJSONBodySchemas(t *testing.T) {
 	type metadata struct {
 		Extra map[string]string `json:",embed"`
 	}
-	api.Post("/metadata", "", func(_ context.Context, v metadata) (metadata, error) { return v, nil }, routes.OperationID("metadata"), routes.StrictJSON(true))
+	api.Post("/metadata", "", func(_ context.Context, v metadata) (metadata, error) { return v, nil }, routes.OperationID("metadata"),
+		routes.StrictJSON(true), routes.JSONResponse(201, "Labels", routes.SchemaOf[map[string]string]("Labels")))
 	doc := generateTypedOpenAPI(t, api.Routes())
-	fallback := doc.Paths.Value("/metadata").Post.RequestBody.Value.Content["application/json"].Schema.Value
-	if fallback.VisitJSON(map[string]any{"color": "red"}) != nil || fallback.VisitJSON(map[string]any{"color": 3.0}) == nil {
-		t.Error("embedded map lost its value schema")
+	meta := doc.Paths.Value("/metadata").Post
+	for _, fallback := range []*openapi3.SchemaRef{
+		meta.RequestBody.Value.Content["application/json"].Schema,
+		meta.Responses.Status(200).Value.Content["application/json"].Schema,
+	} {
+		if fallback.Value.VisitJSON(map[string]any{"color": "red"}) != nil || fallback.Value.VisitJSON(map[string]any{"color": 3.0}) == nil {
+			t.Error("embedded map lost its value schema")
+		}
 	}
 	op := doc.Paths.Value("/items").Post
 	for media, body := range op.RequestBody.Value.Content {
@@ -708,9 +739,6 @@ func TestTypedDeclarations(t *testing.T) {
 	rejectRequest[embedded](t)
 	rejectRequest[customRequest](t)
 	rejectRequest[struct {
-		Token string `header:"authorization"`
-	}](t)
-	rejectRequest[struct {
 		Trace string `header:"X Trace,required"`
 	}](t)
 	rejectRequest[struct {
@@ -742,6 +770,8 @@ func TestTypedDeclarations(t *testing.T) {
 		})
 	}
 	mustPanic(t, func() { routes.SuccessStatus(201)(&routes.Route{Handler: http.NotFoundHandler()}) })
+	mustPanic(t, func() { routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{MaxDepth: -1})) })
+	mustPanic(t, func() { api.Post("/", "", noContent, routes.JSONOptions(decoder.JSONOptions{MaxKeyLength: -1})) })
 	api.Patch("/items/{id}", "", func(context.Context, updateRequest) (int, error) { return 0, nil })
 	if _, err := routes.NewHandler(api.RoutesAt("/{extra}/{tenant}"), routes.HandlerOptions{}); err != nil {
 		t.Fatalf("unbound prefix: %v", err)

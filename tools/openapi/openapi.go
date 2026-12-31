@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"uuid"
 
 	"github.com/Ithildur/EiluneKit/http/decoder"
 	"github.com/Ithildur/EiluneKit/http/routes"
@@ -91,7 +90,7 @@ type builder struct {
 	schemas         map[string]any
 	schemaCache     map[schemaKey]*openapi3.SchemaRef
 	names           schemaNames
-	looseMedia      [][]string
+	models          map[reflect.Type]schemaModel
 	securitySchemes map[string]routes.SecurityScheme
 	operationIDs    map[string]struct{}
 }
@@ -100,7 +99,7 @@ func newBuilder(routeList []routes.Route) *builder {
 	return &builder{
 		routes:          routeList,
 		names:           make(schemaNames),
-		looseMedia:      make([][]string, len(routeList)),
+		models:          make(map[reflect.Type]schemaModel),
 		schemas:         make(map[string]any),
 		schemaCache:     make(map[schemaKey]*openapi3.SchemaRef),
 		securitySchemes: make(map[string]routes.SecurityScheme),
@@ -290,7 +289,7 @@ func (b *builder) buildRequestBody(index int, route routes.Route) (*openapi3.Req
 	if len(route.RequestBody.Content) == 0 {
 		return nil, routeError(index, route, fmt.Errorf("request body content is required"))
 	}
-	content, err := b.buildContent(route.RequestBody.Content, b.looseMedia[index])
+	content, err := b.buildContent(route.RequestBody.Content, &route)
 	if err != nil {
 		return nil, routeError(index, route, fmt.Errorf("request body: %w", err))
 	}
@@ -366,7 +365,7 @@ func (b *builder) buildHeaders(headers map[string]routes.Header) (openapi3.Heade
 	return out, nil
 }
 
-func (b *builder) buildContent(content routes.Content, loose []string) (openapi3.Content, error) {
+func (b *builder) buildContent(content routes.Content, request *routes.Route) (openapi3.Content, error) {
 	if len(content) == 0 {
 		return nil, nil
 	}
@@ -375,7 +374,7 @@ func (b *builder) buildContent(content routes.Content, loose []string) (openapi3
 		if err := validateMediaType(mediaType); err != nil {
 			return nil, err
 		}
-		schema, err := b.schema(schemaKey{content[mediaType], slices.Contains(loose, mediaType)})
+		schema, err := b.schema(contentKey(content[mediaType], mediaType, request))
 		if err != nil {
 			return nil, fmt.Errorf("media type %q schema: %w", mediaType, err)
 		}
@@ -548,7 +547,34 @@ func routeError(index int, route routes.Route, err error) error {
 
 type schemaKey struct {
 	routes.SchemaRef
-	loose bool
+	schemaPolicy
+	validateFields bool
+}
+
+type schemaPolicy struct {
+	input, loose, rejectNull bool
+	maxCollection            int
+}
+
+func contentKey(ref routes.SchemaRef, mediaType string, request *routes.Route) schemaKey {
+	key := schemaKey{SchemaRef: ref}
+	if request == nil {
+		return key
+	}
+	key.input = true
+	h, ok := request.Handler.(interface {
+		JSONBinding(reflect.Type) (decoder.JSONOptions, bool)
+	})
+	if !ok || !decoder.IsJSON(mediaType) {
+		return key
+	}
+	if opts, bound := h.JSONBinding(ref.Type); bound {
+		key.loose = !opts.DisallowUnknownFields && !hasDecoder(ref.Type)
+		key.validateFields = opts.ValidateFields
+		key.rejectNull = opts.RejectNull
+		key.maxCollection = opts.MaxCollection
+	}
+	return key
 }
 
 func (b *builder) appendRouteSchemas(out []schemaKey, index int) []schemaKey {
@@ -557,14 +583,8 @@ func (b *builder) appendRouteSchemas(out []schemaKey, index int) []schemaKey {
 		out = append(out, schemaKey{SchemaRef: param.Schema})
 	}
 	if route.RequestBody != nil {
-		h, typed := route.Handler.(interface{ AllowsUnknownJSONFields(reflect.Type) bool })
 		for _, mediaType := range slices.Sorted(maps.Keys(route.RequestBody.Content)) {
-			ref := route.RequestBody.Content[mediaType]
-			loose := typed && h.AllowsUnknownJSONFields(ref.Type) && decoder.IsJSON(mediaType)
-			if loose {
-				b.looseMedia[index] = append(b.looseMedia[index], mediaType)
-			}
-			out = append(out, schemaKey{ref, loose})
+			out = append(out, contentKey(route.RequestBody.Content[mediaType], mediaType, &route))
 		}
 	}
 	for _, status := range slices.Sorted(maps.Keys(route.Responses)) {
@@ -642,9 +662,8 @@ func (b *builder) reflectSchema(ref schemaKey) (schema *jsonschema.Schema, nulla
 		}
 	}()
 	wire, nullable := wireType(ref.Type)
-	defs := make(jsonschema.Definitions)
-	name := func(t reflect.Type) string { return b.names.name(t, ref.loose) }
-	r := jsonschema.Reflector{Anonymous: true, Namer: name, Mapper: schemaMapper(defs, name), AllowAdditionalProperties: ref.loose}
+	name := func(t reflect.Type) string { return b.names.name(t, ref.schemaPolicy) }
+	r := jsonschema.Reflector{Anonymous: true, Namer: name, AllowAdditionalProperties: ref.loose}
 	if ref.loose {
 		// A custom decoder owns its whole subtree, even when a sibling uses the same model.
 		// 自定义解码器接管整个子树，即使相邻字段使用了同一模型。
@@ -653,54 +672,21 @@ func (b *builder) reflectSchema(ref schemaKey) (schema *jsonschema.Schema, nulla
 				return ""
 			}
 			var closed *openapi3.SchemaRef
-			closed, err = b.schema(schemaKey{Type: t})
+			policy := ref.schemaPolicy
+			policy.loose = false
+			closed, err = b.schema(schemaKey{Type: t, schemaPolicy: policy})
 			if err != nil {
 				return ""
 			}
 			return jsonschema.ID(closed.Ref)
 		}
 	}
-	schema = r.ReflectFromType(wire)
+	schema = b.reflectModel(r, wire)
 	if err != nil {
 		return nil, false, err
 	}
-	for name, def := range defs {
-		if schema.Definitions[name] != nil {
-			return nil, false, fmt.Errorf("schema component %q has conflicting definitions", name)
-		}
-		schema.Definitions[name] = def
-	}
-	applyJSONFields(wire, schema)
-	return schema, nullable, nil
-}
-
-// The reflector inlines mapped types, bypassing named definitions and schema hooks.
-// 反射器会内联映射结果，跳过具名定义和自定义 schema 方法。
-func schemaMapper(defs jsonschema.Definitions, nameOf func(reflect.Type) string) func(reflect.Type) *jsonschema.Schema {
-	return func(t reflect.Type) *jsonschema.Schema {
-		if t == reflect.TypeFor[uuid.UUID]() {
-			return &jsonschema.Schema{Type: "string", Format: "uuid"}
-		}
-		if t.Kind() != reflect.Array || t.Elem() != reflect.TypeFor[byte]() {
-			return nil
-		}
-		ptr := reflect.Zero(reflect.PointerTo(t)).Interface()
-		if t.Implements(reflect.TypeFor[schemaProvider]()) || httproute.HasJSONEncoder(ptr) || httproute.HasJSONDecoder(ptr) {
-			return nil
-		}
-		name := nameOf(t)
-		if defs[name] == nil {
-			s := &jsonschema.Schema{Type: "string", ContentEncoding: "base64"}
-			if name == "" {
-				return s
-			}
-			if ext, ok := reflect.TypeAssert[schemaExtender](reflect.Zero(t)); ok {
-				ext.JSONSchemaExtend(s)
-			}
-			defs[name] = s
-		}
-		return &jsonschema.Schema{Ref: "#/$defs/" + name}
-	}
+	b.applyJSONFields(wire, schema, ref)
+	return schema, nullable && !ref.rejectNull, nil
 }
 
 // Keep number tokens intact, including large integers and signed zero.

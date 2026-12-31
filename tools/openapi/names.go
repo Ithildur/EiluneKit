@@ -6,13 +6,13 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/Ithildur/EiluneKit/internal/httproute"
+	"github.com/Ithildur/EiluneKit/internal/jsonmodel"
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
 type component struct {
-	typ   reflect.Type
-	loose bool
+	typ reflect.Type
+	schemaPolicy
 }
 
 // Assign public names before reflection. The reflector also resolves nested
@@ -22,19 +22,26 @@ type schemaNames map[component]string
 
 func (b *builder) prepareSchemas() error {
 	reserved := make(map[string]reflect.Type)
+	shared := make(map[component]bool)
 	var refs []schemaKey
 	for i, route := range b.routes {
 		refs = b.appendRouteSchemas(refs[:0], i)
 		for _, ref := range refs {
-			if err := b.names.collect(ref, reserved); err != nil {
+			if err := b.collectSchema(ref, reserved, shared); err != nil {
 				return routeError(i, route, err)
 			}
 		}
 	}
-	return b.names.resolve(reserved)
+	if err := b.names.resolve(reserved); err != nil {
+		return err
+	}
+	for key := range shared {
+		b.names[key] = b.names[component{typ: key.typ}]
+	}
+	return nil
 }
 
-func (n schemaNames) collect(ref schemaKey, reserved map[string]reflect.Type) (err error) {
+func (b *builder) collectSchema(ref schemaKey, reserved map[string]reflect.Type, shared map[component]bool) (err error) {
 	if ref.Type == nil {
 		return fmt.Errorf("schema type is required")
 	}
@@ -43,7 +50,7 @@ func (n schemaNames) collect(ref schemaKey, reserved map[string]reflect.Type) (e
 			err = fmt.Errorf("reflect type %s: %v", ref.Type, v)
 		}
 	}()
-	key := n.visit(ref.Type, ref.loose)
+	key := b.visitSchema(ref.Type, ref.schemaPolicy, shared)
 	if ref.Name == "" {
 		return nil
 	}
@@ -58,34 +65,39 @@ func (n schemaNames) collect(ref schemaKey, reserved map[string]reflect.Type) (e
 	}
 	reserved[ref.Name] = key.typ
 	key.typ = indirectType(ref.Type)
-	if existing := n[key]; existing != "" && existing != ref.Name {
+	if existing := b.names[key]; existing != "" && existing != ref.Name {
 		return fmt.Errorf("type %s uses both schema names %q and %q", key.typ, existing, ref.Name)
 	}
-	n[key] = ref.Name
+	b.names[key] = ref.Name
 	return nil
 }
 
-func (n schemaNames) name(t reflect.Type, loose bool) string {
+func (n schemaNames) name(t reflect.Type, policy schemaPolicy) string {
 	t, _ = wireType(t)
-	if loose {
-		if name := n[component{t, true}]; name != "" {
-			return name
-		}
+	if t.Implements(reflect.TypeFor[schemaProvider]()) {
+		policy = schemaPolicy{}
 	}
-	return n[component{typ: t}]
+	return n[component{t, policy}]
 }
 
 func hasDecoder(t reflect.Type) bool {
-	return httproute.HasJSONDecoder(reflect.Zero(reflect.PointerTo(indirectType(t))).Interface())
+	return jsonmodel.HasDecoder(indirectType(t))
 }
 
-// Only objects and collections containing them need distinct request schemas.
-// 只有对象和包含对象的集合才需要区分请求 Schema。
-func (n schemaNames) visit(t reflect.Type, loose bool) component {
-	loose = loose && !hasDecoder(t)
+// Keep the shared name when no field or nested reference depends on the request policy.
+// 字段和嵌套引用均不受请求策略影响时复用组件名。
+func (b *builder) visitSchema(t reflect.Type, policy schemaPolicy, shared map[component]bool) component {
+	n := b.names
+	policy.loose = policy.loose && !hasDecoder(t)
 	t, _ = wireType(t)
 	custom := t.Implements(reflect.TypeFor[schemaProvider]())
-	key := component{typ: t, loose: loose && !custom}
+	if custom {
+		policy = schemaPolicy{}
+	}
+	key := component{t, policy}
+	if shared[key] {
+		return component{typ: t}
+	}
 	if _, ok := n[key]; ok {
 		return key
 	}
@@ -93,32 +105,49 @@ func (n schemaNames) visit(t reflect.Type, loose bool) component {
 		n[key] = ""
 		return key
 	}
+	if untypedJSON(t) {
+		key.input = policy.rejectNull || policy.maxCollection > 0
+		return key
+	}
+	var affected bool
 	switch t.Kind() {
 	case reflect.Struct:
 		n[key] = ""
-		for _, f := range httproute.JSONFields(t) {
-			if f.Tag.Get("jsonschema") != "-" {
-				n.visit(propertyType(f), key.loose)
+		affected = policy.loose || policy.maxCollection > 0
+		for _, f := range b.model(t).fields {
+			child := b.visitSchema(f.Type, policy, shared)
+			if policy.input && !affected {
+				affected = child.input || f.alwaysEncoded ||
+					policy.shape(f.Type, f.Tag) != (schemaPolicy{}).shape(f.Type, f.Tag)
 			}
 		}
 	case reflect.Array, reflect.Slice, reflect.Map:
 		n[key] = ""
-		child := n.visit(t.Elem(), key.loose)
-		if key.loose && !child.loose {
-			delete(n, key)
-			key.loose = false
-			if _, ok := n[key]; !ok {
-				n[key] = ""
-			}
-		}
+		child := b.visitSchema(t.Elem(), policy, shared)
+		_, pointer := wireType(t.Elem())
+		affected = child.input || policy.maxCollection > 0 || policy.rejectNull && pointer
 	default:
-		key.loose = false
+		return component{typ: t}
+	}
+	if policy.input && !affected {
+		// Remember the collapsed key so siblings and other routes skip the same subtree.
+		// 记录已合并的键，避免兄弟字段和其他路由重复遍历同一子树。
+		shared[key] = true
+		delete(n, key)
+		key = component{typ: t}
+		if _, ok := n[key]; !ok {
+			n[key] = ""
+		}
 	}
 	return key
 }
 
 func (n schemaNames) resolve(reserved map[string]reflect.Type) error {
 	paths := make(map[component]string)
+	variants := make(map[reflect.Type]int)
+	for key := range n {
+		variants[key.typ]++
+	}
 	for key, explicit := range n {
 		if explicit != "" || key.typ.Name() == "" {
 			continue
@@ -128,8 +157,17 @@ func (n schemaNames) resolve(reserved map[string]reflect.Type) error {
 		if base != "" {
 			name = base + "." + name
 		}
-		if _, closed := n[component{typ: key.typ}]; key.loose && closed {
+		if key.input && variants[key.typ] > 1 {
 			name += ".Input"
+			if !key.loose {
+				name += ".Closed"
+			}
+			if key.rejectNull {
+				name += ".NonNull"
+			}
+			if key.maxCollection > 0 {
+				name += fmt.Sprintf(".Max%d", key.maxCollection)
+			}
 		}
 		n[key] = sanitizeComponentName(name)
 		paths[key] = parent
