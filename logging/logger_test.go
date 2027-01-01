@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,9 +18,9 @@ func TestTextLogValues(t *testing.T) {
 	logger.With("id", 7).WithGroup("job").With("name", "a b").Info("saved",
 		slog.Group("stats", "count", uint64(10), "delta", -42, "ratio", 1.25, "ok", true),
 		"at", time.Date(2026, 1, 2, 3, 4, 5, 0, time.Local),
-		"took", time.Microsecond, "err", errors.New("disk full"), "empty", "", "value", nil)
+		"took", time.Microsecond, "err", errors.New("disk full"), "path", (*os.PathError)(nil), "empty", "", "value", nil)
 	want := `[INFO] saved id=7 job.name="a b" job.stats.count=10 job.stats.delta=-42 job.stats.ratio=1.25 job.stats.ok=true` +
-		` job.at="2026-01-02 03:04:05" job.took=1µs job.err="disk full" job.empty="" job.value=null` + "\n"
+		` job.at="2026-01-02 03:04:05" job.took=1µs job.err="disk full" job.path=<nil> job.empty="" job.value=null` + "\n"
 	if !strings.HasSuffix(out.String(), want) {
 		t.Fatalf("got %q, want suffix %q", out.String(), want)
 	}

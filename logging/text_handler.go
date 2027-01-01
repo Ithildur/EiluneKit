@@ -132,14 +132,11 @@ func appendValue(line []byte, v slog.Value, timeFormat string) []byte {
 	case slog.KindFloat64:
 		return strconv.AppendFloat(line, v.Float64(), 'f', -1, 64)
 	}
-	switch value := v.Any().(type) {
-	case error:
-		return appendField(line, value.Error())
-	case nil:
+	value := v.Any()
+	if value == nil {
 		return append(line, "null"...)
-	default:
-		return appendField(line, fmt.Sprint(value))
 	}
+	return appendField(line, fmt.Sprint(value))
 }
 
 func appendField(line []byte, s string) []byte {
