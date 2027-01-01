@@ -116,8 +116,9 @@ func Misconfigured() error { return routes.Error(500, "auth_misconfigured", "aut
 
 // WriteError writes a mapped authentication failure from middleware.
 // WriteError 在中间件中写入映射后的认证错误。
-func WriteError(w http.ResponseWriter, err error) {
+func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	if e, ok := errors.AsType[*httproute.Error](err); ok {
+		httproute.AllowEarlyResponse(w, r)
 		response.WriteJSON(w, e.Status, e.Body)
 	}
 }

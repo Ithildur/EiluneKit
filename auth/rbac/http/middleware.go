@@ -9,7 +9,6 @@ import (
 	authcore "github.com/Ithildur/EiluneKit/auth"
 	authjwt "github.com/Ithildur/EiluneKit/auth/jwt"
 	corerbac "github.com/Ithildur/EiluneKit/auth/rbac"
-	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/http/routes"
 	"github.com/Ithildur/EiluneKit/internal/authroute"
 	"github.com/Ithildur/EiluneKit/internal/httproute"
@@ -100,7 +99,7 @@ func (m Middleware) RequireRoleAndScope(role, scope string) func(http.Handler) h
 
 func invalidRequirement(http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authroute.WriteError(w, authroute.Misconfigured())
+		authroute.WriteError(w, r, authroute.Misconfigured())
 	})
 }
 
@@ -109,11 +108,11 @@ func (m Middleware) require(allowed func(authcore.Principal) bool) routes.Middle
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p, ctx, err := m.principal(r.Context(), r.Header.Get("Authorization"))
 			if err != nil {
-				authroute.WriteError(w, mapAuthError(r.Context(), err))
+				authroute.WriteError(w, r, mapAuthError(r.Context(), err))
 				return
 			}
 			if !allowed(p) {
-				response.WriteJSONError(w, http.StatusForbidden, "forbidden", "forbidden")
+				authroute.WriteError(w, r, routes.Error(403, "forbidden", "forbidden"))
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(ctx))

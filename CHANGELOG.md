@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.0-beta.5 - Unreleased
+
+### Fixed
+
+- On HTTP/1.x keep-alive connections, authentication, rate limiting, CAPTCHA and JSON media type checks can now reject a stalled upload before reading the remaining body. Response writer wrappers must support `EnableFullDuplex` or `Unwrap`.
+
 ## v0.6.0-beta.4 - 2027-01-01
 
 Typed routes can now [bind a whole JSON value](http/routes/README.md#binding-the-whole-json-body) and distinguish a missing body from `{}`. This beta also changes [Blueprint configuration](http/routes/README.md#usage) and the [refresh token rotation contract](auth/http/README.md#contracts).

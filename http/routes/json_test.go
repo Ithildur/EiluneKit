@@ -40,6 +40,7 @@ func TestEarlyJSONRejectionOnKeepAlive(t *testing.T) {
 	api := routes.NewBlueprint()
 	api.JSONOptions(decoder.JSONOptions{RejectNull: true})
 	api.Post("/", "", func(_ context.Context, in input) (int, error) { return in.N, nil })
+	api.Post("/guarded", "", noContent, routes.Use(middleware.RequireJSONBody), routes.Auth(routes.AuthRequired))
 	api.Post("/fields", "", func(_ context.Context, in input) (int, error) { return in.N, nil },
 		routes.JSONOptions(decoder.JSONOptions{ValidateFields: true}))
 	api.Post("/optional", "", func(_ context.Context, in struct {
@@ -116,6 +117,11 @@ func TestEarlyJSONRejectionOnKeepAlive(t *testing.T) {
 	exchange(strings.Repeat(" ", 30000)+head+"7\r\n\r\n"+`{"n":2}`, 200, "2")
 
 	const text = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 30000\r\n\r\n"
+	exchange(strings.Replace(text, "POST / ", "POST /guarded ", 1)+"!", 415,
+		`{"code":"unsupported_media_type","message":"content-type must be application/json"}`)
+	exchange(strings.Repeat(" ", 29999)+strings.Replace(head, "POST / ", "POST /guarded ", 1)+"30000\r\n\r\n", 401,
+		`{"code":"unauthorized","message":"authentication required"}`)
+	exchange(strings.Repeat(" ", 30000)+head+"7\r\n\r\n"+`{"n":3}`, 200, "3")
 	exchange(text+"!", 415, `{"code":"unsupported_media_type","message":"content-type must be application/json"}`)
 	exchange(strings.Repeat(" ", 29999)+head+"30000\r\n\r\n{"+strings.Repeat(" ", bodyLimit),
 		413, `{"code":"body_too_large","message":"request body too large"}`)

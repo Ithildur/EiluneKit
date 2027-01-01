@@ -8,7 +8,6 @@ import (
 
 	authjwt "github.com/Ithildur/EiluneKit/auth/jwt"
 	authsession "github.com/Ithildur/EiluneKit/auth/session"
-	"github.com/Ithildur/EiluneKit/http/response"
 	"github.com/Ithildur/EiluneKit/http/routes"
 	"github.com/Ithildur/EiluneKit/internal/authroute"
 )
@@ -64,7 +63,7 @@ func bearerMiddleware(auth AccessTokenValidator, optional bool) routes.Middlewar
 			}
 			ctx, err := bearerContext(r.Context(), auth, header)
 			if err != nil {
-				authroute.WriteError(w, mapAuthError(r.Context(), err))
+				authroute.WriteError(w, r, mapAuthError(r.Context(), err))
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(ctx))
@@ -105,17 +104,17 @@ func RequireAPIKey(auth APIKeyValidator, header string) (func(stdhttp.Handler) s
 		return stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 			key := strings.TrimSpace(r.Header.Get(header))
 			if key == "" {
-				response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "missing api key")
+				authroute.WriteError(w, r, routes.Error(401, "unauthorized", "missing api key"))
 				return
 			}
 
 			ok, err := auth.ValidateAPIKey(r.Context(), key)
 			switch {
 			case err != nil:
-				authroute.WriteError(w, mapAuthError(r.Context(), err))
+				authroute.WriteError(w, r, mapAuthError(r.Context(), err))
 				return
 			case !ok:
-				response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "api key invalid")
+				authroute.WriteError(w, r, routes.Error(401, "unauthorized", "api key invalid"))
 				return
 			}
 
@@ -128,13 +127,13 @@ func (h *Handler) requireRefreshCookie() func(stdhttp.Handler) stdhttp.Handler {
 	return func(next stdhttp.Handler) stdhttp.Handler {
 		return stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 			if !authsession.ValidateDoubleSubmit(r, h.options.CSRFCookieName, h.options.CSRFHeaderName) {
-				response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "csrf validation failed")
+				authroute.WriteError(w, r, routes.Error(401, "unauthorized", "csrf validation failed"))
 				return
 			}
 
 			refresh := authsession.ReadCookie(r, h.options.RefreshCookieName)
 			if refresh == "" {
-				response.WriteJSONError(w, stdhttp.StatusUnauthorized, "unauthorized", "refresh token missing")
+				authroute.WriteError(w, r, routes.Error(401, "unauthorized", "refresh token missing"))
 				return
 			}
 

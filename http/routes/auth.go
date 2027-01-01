@@ -6,6 +6,7 @@ import (
 
 	"github.com/Ithildur/EiluneKit/contextutil"
 	"github.com/Ithildur/EiluneKit/http/response"
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 )
 
 type authenticatedContextKey struct{}
@@ -34,6 +35,7 @@ func requireAuthenticated(next, unauthorized http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !Authenticated(r.Context()) {
+			httproute.AllowEarlyResponse(w, r)
 			unauthorized.ServeHTTP(w, r)
 			return
 		}

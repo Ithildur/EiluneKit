@@ -18,3 +18,12 @@ func ValidHeaderName(name string) bool {
 func HasBody(r *http.Request) bool {
 	return r.Body != nil && r.Body != http.NoBody && (r.ContentLength != 0 || len(r.TransferEncoding) > 0)
 }
+
+// AllowEarlyResponse lets net/http send a rejection before draining an HTTP/1
+// upload on a persistent connection, when the writer supports full duplex.
+// AllowEarlyResponse 让支持全双工的写入器在 HTTP/1 长连接上先发送拒绝响应，再排空上传内容。
+func AllowEarlyResponse(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor == 1 && !r.Close && HasBody(r) {
+		_ = http.NewResponseController(w).EnableFullDuplex()
+	}
+}

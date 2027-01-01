@@ -135,12 +135,7 @@ func (b *Blueprint) register[Req any](
 			if httproute.RequestCanceled(r.Context(), failure.Err) {
 				return nil
 			}
-			if r.ProtoMajor == 1 && !r.Close && httproute.HasBody(r) {
-				// Let net/http send the rejection before draining a stalled upload.
-				// Writers without full-duplex support keep their normal behavior.
-				// 允许 net/http 在排空停滞的上传前发送错误。不支持全双工的写入器保持原有行为。
-				_ = http.NewResponseController(w).EnableFullDuplex()
-			}
+			httproute.AllowEarlyResponse(w, r)
 			return failure.mapError(r, cfg.mapBindingError)
 		}
 		return serve(w, r, req, cfg)

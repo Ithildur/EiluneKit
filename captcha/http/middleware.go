@@ -46,12 +46,12 @@ func New(opts Options) (func(http.Handler) http.Handler, error) {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			token := r.Header.Get(TokenHeader)
 			if strings.TrimSpace(token) == "" {
-				writeError(w, captcha.ErrRequired)
+				writeError(w, r, captcha.ErrRequired)
 				return
 			}
 			if err := opts.Verify(r.Context(), token); err != nil {
 				if !httproute.RequestCanceled(r.Context(), err) {
-					writeError(w, err)
+					writeError(w, r, err)
 				}
 				return
 			}
@@ -60,7 +60,8 @@ func New(opts Options) (func(http.Handler) http.Handler, error) {
 	}, nil
 }
 
-func writeError(w http.ResponseWriter, err error) {
+func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	httproute.AllowEarlyResponse(w, r)
 	switch {
 	case errors.Is(err, captcha.ErrMisconfigured):
 		response.WriteJSONError(w, http.StatusInternalServerError, "captcha_misconfigured", "captcha is misconfigured")

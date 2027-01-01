@@ -8,7 +8,7 @@ import (
 
 	"github.com/Ithildur/EiluneKit/clientip"
 	"github.com/Ithildur/EiluneKit/http/response"
-
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 	"github.com/go-chi/httprate"
 )
 
@@ -52,17 +52,20 @@ func RateLimit(opts RateLimitOptions) func(http.Handler) http.Handler {
 	if opts.KeyFunc == nil {
 		opts.KeyFunc = RateLimitKeyByIP(24, 40, RateLimitKeyOptions{})
 	}
-	if opts.OnLimit == nil {
-		opts.OnLimit = func(w http.ResponseWriter, r *http.Request) {
-			response.WriteJSONError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+	onLimit := func(w http.ResponseWriter, r *http.Request) {
+		httproute.AllowEarlyResponse(w, r)
+		if opts.OnLimit != nil {
+			opts.OnLimit(w, r)
+			return
 		}
+		response.WriteJSONError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 	}
 
 	return httprate.LimitBy(
 		opts.Requests,
 		opts.Window,
 		opts.KeyFunc,
-		httprate.WithLimitHandler(opts.OnLimit),
+		httprate.WithLimitHandler(onLimit),
 	)
 }
 

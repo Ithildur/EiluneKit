@@ -17,6 +17,7 @@ import (
 func RequireJSONBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if httproute.HasBody(r) && !decoder.IsJSON(r.Header.Get("Content-Type")) {
+			httproute.AllowEarlyResponse(w, r)
 			response.WriteJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "content-type must be application/json")
 			return
 		}
