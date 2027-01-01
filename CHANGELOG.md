@@ -11,6 +11,7 @@
 
 - On HTTP/1.x keep-alive connections, routing, authentication, rate limiting, CAPTCHA and JSON media type checks can now reject a stalled upload before reading the remaining body. Response writer wrappers must support `EnableFullDuplex` or `Unwrap`.
 - Text logs use Go's default formatting for errors. A typed nil error such as `(*os.PathError)(nil)` prints as `<nil>` without interrupting logging or panic recovery.
+- OpenAPI request and response schemas for maps with signed integer keys now accept negative keys such as `"-1"`.
 
 ## v0.6.0-beta.4 - 2027-01-01
 

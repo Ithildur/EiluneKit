@@ -193,6 +193,12 @@ func (b *builder) applyJSONFields(t reflect.Type, root *jsonschema.Schema, p sch
 		case reflect.Array, reflect.Slice:
 			s.Items = visit(t.Elem(), s.Items, "")
 		case reflect.Map:
+			// invopop/jsonschema#203: the default signed-key pattern excludes negative keys.
+			// invopop/jsonschema#203：有符号整数键的默认正则遗漏了负数。
+			if item := s.PatternProperties[`^[0-9]+$`]; item != nil && len(s.PatternProperties) == 1 &&
+				s.AdditionalProperties == jsonschema.FalseSchema && reflect.Zero(t.Key()).CanInt() {
+				s.PatternProperties = map[string]*jsonschema.Schema{`^-?[0-9]+$`: item}
+			}
 			s.AdditionalProperties = visit(t.Elem(), s.AdditionalProperties, "")
 			for pattern, item := range s.PatternProperties {
 				s.PatternProperties[pattern] = visit(t.Elem(), item, "")

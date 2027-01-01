@@ -155,6 +155,11 @@ func TestJSONBodyBinding(t *testing.T) {
 	}) (jsontext.Value, error) {
 		return req.Body, nil
 	}, routes.OperationID("raw"))
+	api.Post("/labels", "", func(_ context.Context, req struct {
+		Body map[int64]*string `body:"json"`
+	}) (map[int64]*string, error) {
+		return req.Body, nil
+	}, routes.OperationID("labels"))
 	list := api.Routes()
 	h := mustHandler(t, list)
 	doc := generateTypedOpenAPI(t, list)
@@ -176,6 +181,10 @@ func TestJSONBodyBinding(t *testing.T) {
 		{"/raw", "null", 400, ""},
 		{"/raw", `[null,1]`, 200, `[null,1]`},
 		{"/raw", `[1,2,3]`, 400, ""},
+		{"/labels", `{"-1":"red"}`, 200, `{"-1":"red"}`},
+		{"/labels", `{"0":null,"2":"blue"}`, 200, ""},
+		{"/labels", `{"a":"red"}`, 400, ""},
+		{"/labels", `{"-1":42}`, 400, ""},
 	} {
 		w := postJSON(h, strings.Replace(tc.path, "{id}", "7", 1), tc.body)
 		if w.Code != tc.status || tc.want != "" && w.Body.String() != tc.want {
