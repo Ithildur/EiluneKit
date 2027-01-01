@@ -9,12 +9,10 @@ import (
 	"net/http"
 
 	"github.com/Ithildur/EiluneKit/auth/passkey"
-	"github.com/Ithildur/EiluneKit/http/decoder"
 	"github.com/Ithildur/EiluneKit/http/middleware"
 	"github.com/Ithildur/EiluneKit/http/routes"
 	"github.com/Ithildur/EiluneKit/internal/authroute"
 	"github.com/Ithildur/EiluneKit/internal/httproute"
-	"github.com/go-chi/chi/v5"
 	"github.com/invopop/jsonschema"
 )
 
@@ -41,9 +39,19 @@ func (request) JSONSchemaExtend(schema *jsonschema.Schema) {
 	schema.Properties.Set("credential", &jsonschema.Schema{Type: "object"})
 }
 
-type renameRequest struct {
+type renameBody struct {
 	Name string `json:"name"`
 }
+
+type renameRequest struct {
+	ID   string     `path:"id"`
+	Body renameBody `body:"json"`
+}
+
+type deleteRequest struct {
+	ID string `path:"id"`
+}
+
 type listResponse struct {
 	Credentials []passkey.Info `json:"credentials"`
 }
@@ -53,12 +61,15 @@ type listResponse struct {
 func (h Handler) Routes(maxBody int64, rate routes.Middleware) []routes.Route {
 	b := routes.NewBlueprint()
 	b.Auth(routes.AuthPublic)
+	b.StrictJSON(true)
 	b.Post("/passkey", "Register or authenticate a passkey; registration requires a user bearer token", h.ceremony,
 		routes.OperationID("PasskeyCeremony"),
 		routes.Auth(routes.AuthOptional),
 		routes.Security(routes.SecurityRequirement{}, authroute.Bearer()),
 		routes.JSONBody(routes.SchemaOf[request]("PasskeyRequest"), true),
 		routes.JSONResponse(http.StatusOK, "Begin: flow_id and options; register.finish: credential metadata; login.finish: the auth adapter's login response", routes.SchemaOf[any]("")),
+		// Reject unsupported media types before counting a ceremony attempt.
+		// 在计入流程限流次数前拒绝不支持的媒体类型。
 		routes.Use(middleware.LimitBody(maxBody), middleware.RequireJSONBody),
 		authroute.LoginRateLimit(rate),
 		authroute.ErrorResponses(400, 401, 409, 413, 415, 500, 503),
@@ -69,18 +80,17 @@ func (h Handler) Routes(maxBody int64, rate routes.Middleware) []routes.Route {
 	management.Use(h.Authenticate)
 	security := routes.Security(authroute.Bearer())
 	failures := authroute.ErrorResponses(400, 401, 404, 413, 415, 500, 503)
-	id := routes.Parameters(routes.Parameter{Name: "id", In: routes.ParameterPath, Required: true, Schema: routes.SchemaOf[string]("")})
 	management.Get("", "List passkeys", h.list, security, failures,
 		routes.OperationID("ListPasskeys"),
 		routes.JSONResponse(200, "Credentials", routes.SchemaOf[listResponse]("PasskeyListResponse")),
 	)
-	management.Patch("/{id}", "Rename passkey", h.rename, security, failures, id,
+	management.Patch("/{id}", "Rename passkey", h.rename, security, failures,
 		routes.OperationID("RenamePasskey"),
-		routes.JSONBody(routes.SchemaOf[renameRequest]("PasskeyRenameRequest"), true),
-		routes.Use(middleware.LimitBody(maxBody), middleware.RequireJSONBody),
+		routes.JSONBody(routes.SchemaOf[renameBody]("PasskeyRenameRequest"), true),
+		routes.Use(middleware.LimitBody(maxBody), middleware.RequireJSONBody, h.requireUser),
 		routes.EmptyResponse(204, "Renamed"),
 	)
-	management.Delete("/{id}", "Delete passkey", h.delete, security, failures, id,
+	management.Delete("/{id}", "Delete passkey", h.delete, security, failures,
 		routes.OperationID("DeletePasskey"),
 		routes.EmptyResponse(204, "Deleted"),
 	)
@@ -88,18 +98,12 @@ func (h Handler) Routes(maxBody int64, rate routes.Middleware) []routes.Route {
 	return b.Routes()
 }
 
-func (h Handler) ceremony(ctx context.Context, _ struct{}) (any, error) {
-	r := routes.HTTP(ctx).Request
-	defer r.Body.Close()
-	var req request
-	if err := decode(r, &req); err != nil {
-		return nil, err
-	}
+func (h Handler) ceremony(ctx context.Context, req request) (any, error) {
 	var result any
 	var err error
 	switch req.Operation {
 	case "register.begin", "register.finish":
-		authenticated, authErr := h.AuthenticateRegistration(ctx, r.Header.Get("Authorization"))
+		authenticated, authErr := h.AuthenticateRegistration(ctx, routes.HTTP(ctx).Request.Header.Get("Authorization"))
 		if authErr != nil {
 			return nil, h.MapAuthError(ctx, authErr)
 		}
@@ -131,6 +135,18 @@ func (h Handler) ceremony(ctx context.Context, _ struct{}) (any, error) {
 
 func userRequired() error { return routes.Error(401, "unauthorized", "user authentication required") }
 
+// RBAC also authenticates API tokens. Reject them before binding the rename body.
+// RBAC 也接受 API 令牌，必须在绑定重命名请求体前拒绝这类主体。
+func (h Handler) requireUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := h.UserID(r.Context()); !ok {
+			authroute.WriteError(w, r, userRequired())
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (h Handler) list(ctx context.Context, _ struct{}) (listResponse, error) {
 	id, ok := h.UserID(ctx)
 	if !ok {
@@ -143,40 +159,19 @@ func (h Handler) list(ctx context.Context, _ struct{}) (listResponse, error) {
 	return listResponse{Credentials: items}, nil
 }
 
-func (h Handler) rename(ctx context.Context, _ struct{}) (struct{}, error) {
-	r := routes.HTTP(ctx).Request
-	defer r.Body.Close()
+func (h Handler) rename(ctx context.Context, req renameRequest) (struct{}, error) {
+	id, _ := h.UserID(ctx)
+	err := h.Service.Rename(ctx, id, req.ID, req.Body.Name)
+	return struct{}{}, h.mapError(ctx, err)
+}
+
+func (h Handler) delete(ctx context.Context, req deleteRequest) (struct{}, error) {
 	id, ok := h.UserID(ctx)
 	if !ok {
 		return struct{}{}, userRequired()
 	}
-	var req renameRequest
-	if err := decode(r, &req); err != nil {
-		return struct{}{}, err
-	}
-	err := h.Service.Rename(ctx, id, chi.URLParam(r, "id"), req.Name)
+	err := h.Service.Delete(ctx, id, req.ID)
 	return struct{}{}, h.mapError(ctx, err)
-}
-
-func (h Handler) delete(ctx context.Context, _ struct{}) (struct{}, error) {
-	id, ok := h.UserID(ctx)
-	if !ok {
-		return struct{}{}, userRequired()
-	}
-	err := h.Service.Delete(ctx, id, chi.URLParam(routes.HTTP(ctx).Request, "id"))
-	return struct{}{}, h.mapError(ctx, err)
-}
-
-func decode(r *http.Request, dst any) error {
-	err := decoder.DecodeJSONBodyWithOptions(r, dst, decoder.JSONOptions{DisallowUnknownFields: true})
-	switch {
-	case err == nil, httproute.RequestCanceled(r.Context(), err):
-		return err
-	case errors.Is(err, decoder.ErrBodyTooLarge):
-		return routes.Error(413, "body_too_large", "request body too large")
-	default:
-		return routes.Error(400, "invalid_json", "invalid json")
-	}
 }
 
 func (h Handler) mapError(ctx context.Context, err error) error {

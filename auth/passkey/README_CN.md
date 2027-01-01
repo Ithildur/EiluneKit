@@ -73,7 +73,9 @@ RBAC 签发前重新加载有效用户，执行现有成功事件，继续返回
 
 ## HTTP 契约
 
-路径遵循现有 `BasePath`，默认 `/auth`。`POST /auth/passkey` 使用 JSON 中的 `operation`：
+路径遵循现有 `BasePath`，默认 `/auth`。POST 和 PATCH 要求提交 JSON 对象。缺少请求体、顶层为 `null` 或包含未知顶层字段时，绑定失败并返回 `400 invalid_json`。
+
+`POST /auth/passkey` 通过 `operation` 字段选择操作。
 
 | operation | 其他字段 | 认证要求 | 成功响应 |
 |---|---|---|---|

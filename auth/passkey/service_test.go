@@ -505,6 +505,9 @@ func TestHTTPAdapters(t *testing.T) {
 			if w := post(map[string]any{"operation": "register.begin", "unknown": true}, ""); w.Code != 400 {
 				t.Fatalf("expected strict decoding before registration auth, got %d", w.Code)
 			}
+			if w := post(nil, ""); w.Code != 400 || !bytes.Contains(w.Body.Bytes(), []byte(`"code":"invalid_json"`)) {
+				t.Fatalf("null ceremony body: %d %s", w.Code, w.Body)
+			}
 			var begin passkey.Registration
 			decode(post(map[string]any{"operation": "register.begin"}, access), &begin)
 			a := newAuthenticator(t, algorithm)
@@ -577,6 +580,16 @@ func TestHTTPAdapters(t *testing.T) {
 					storage.failUsage = false
 					eventFailure = false
 				})
+			}
+			if adapter == "rbac" {
+				r := httptest.NewRequest("PATCH", "/tenants/acme/auth/passkeys/"+info.ID, bytes.NewBufferString("!"))
+				r.Header.Set("Content-Type", "application/json")
+				token := auth.Principal{Kind: auth.PrincipalKindAPIToken, Subject: "app"}
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), token)))
+				if w.Code != 401 {
+					t.Fatalf("expected user authentication before rename binding, got %d %s", w.Code, w.Body)
+				}
 			}
 			if w := call("PATCH", "/auth/passkeys/"+info.ID, map[string]string{"name": "Phone", "id": "other"}, access); w.Code != 400 {
 				t.Fatalf("unexpected rename field accepted: %d %s", w.Code, w.Body)

@@ -5,6 +5,7 @@
 ### Breaking
 
 - `routes.NewHandler` now calls `NotFound` (404 by default) when an unregistered HTTP method targets a missing path. `MethodNotAllowed` (405 by default) runs only when at least one method matches the path and is listed in `Allow`.
+- The built-in passkey endpoints now use typed request binding. A top-level JSON `null` still returns HTTP 400. Its error code is now `invalid_json`, replacing `invalid_operation` for `POST /passkey` and `invalid_name` for `PATCH /passkeys/{id}`.
 
 ### Fixed
 

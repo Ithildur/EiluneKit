@@ -73,7 +73,9 @@ Enable either integration independently. Both existing constructors retain their
 
 ## HTTP contract
 
-Paths follow the existing `BasePath` (default `/auth`). `POST /auth/passkey` takes JSON with `operation`:
+Paths follow the existing `BasePath` (default `/auth`). POST and PATCH require a JSON object. A missing body, a top-level `null` or an unknown top-level field fails binding with `400 invalid_json`.
+
+`POST /auth/passkey` selects the operation with the `operation` field.
 
 | Operation | Other fields | Authentication | Success body |
 |---|---|---|---|
