@@ -51,7 +51,8 @@ type listResponse struct {
 // Routes builds relative routes with body limits and the adapter's rate limiter.
 // Routes 构造相对路由，使用请求体限制及适配器的限流器。
 func (h Handler) Routes(maxBody int64, rate routes.Middleware) []routes.Route {
-	b := routes.NewBlueprint(routes.DefaultAuth(routes.AuthPublic))
+	b := routes.NewBlueprint()
+	b.Auth(routes.AuthPublic)
 	b.Post("/passkey", "Register or authenticate a passkey; registration requires a user bearer token", h.ceremony,
 		routes.OperationID("PasskeyCeremony"),
 		routes.Auth(routes.AuthOptional),
@@ -63,7 +64,9 @@ func (h Handler) Routes(maxBody int64, rate routes.Middleware) []routes.Route {
 		authroute.ErrorResponses(400, 401, 409, 413, 415, 500, 503),
 	)
 
-	management := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired), routes.DefaultMiddleware(h.Authenticate))
+	management := routes.NewBlueprint()
+	management.Auth(routes.AuthRequired)
+	management.Use(h.Authenticate)
 	security := routes.Security(authroute.Bearer())
 	failures := authroute.ErrorResponses(400, 401, 404, 413, 415, 500, 503)
 	id := routes.Parameters(routes.Parameter{Name: "id", In: routes.ParameterPath, Required: true, Schema: routes.SchemaOf[string]("")})

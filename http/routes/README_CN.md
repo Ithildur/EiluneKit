@@ -4,9 +4,22 @@
 
 ## 使用
 
-使用 `routes.Blueprint` 声明和组合端点，再将最终路由列表交给 `routes.NewHandler`。`routes.Route` 也接受任意 `http.Handler`。用 `routes.WithPrefix` 为路由切片添加前缀，按顺序合并后可通过 `routes.Mount` 挂载到已有的 chi 路由器。
+用 `routes.Blueprint` 声明路由。蓝图方法配置整组路由，端点选项只配置当前路由。没有组配置时直接使用 `routes.NewBlueprint()` 或 `Blueprint` 零值。
 
-`Blueprint` 方法依次接收 `path`、`summary`、handler 函数或方法值，以及路由选项。
+```go
+api := routes.NewBlueprint()
+api.Tags("api")
+api.Get("/users", "List users", listUsers, routes.Tags("users"))
+return api.MountAt(router, "/v1")
+```
+
+`Get` 等强类型方法依次接收路径、摘要、处理函数和可选的端点选项。可以在注册端点之前或之后设置组配置。`Routes`、`RoutesAt`、挂载和导出都使用当时的配置，之前生成的副本和已挂载的处理函数保持不变。
+
+用 `parent.Include("/api", child)` 复制子蓝图当时的路由和配置，用 `parent.Add(list...)` 复制已有的路由切片。`routes.Route` 可接收任意 `http.Handler`。子蓝图后续的修改不会传递给父蓝图。
+
+- 父蓝图只补齐缺失的策略。`parent.Auth(routes.AuthRequired)` 保留显式的 `AuthPublic`，`routes.IncludeAuth` 则覆盖本次复制的所有路由的认证要求。
+- 中间件从外到内依次为父蓝图、`IncludeMiddleware`、子蓝图、端点。同一层的 `Use` 按声明顺序执行。
+- 标签按父蓝图、子蓝图、端点、`IncludeTags` 的顺序追加。
 
 ## 完整 HTTP handler
 
@@ -51,7 +64,7 @@ server := &http.Server{
 
 在启动阶段构建 handler。后续修改传入的切片不会重新配置 handler；应用提供的 handler 和中间件本身必须支持并发请求。
 
-请求边界策略放入 `HandlerOptions.Middleware`。仅针对 API 的策略应由应用中间件匹配 `/api` 或 `/api/` 前缀，再设置缓存响应头或应用 `LimitBody`。`DefaultMiddleware` 和 `IncludeMiddleware` 只包装端点，不覆盖路由匹配失败。请求体上限在读取时生效，不预读请求体，也不会自动将 404/405 替换为 413。
+请求边界策略放入 `HandlerOptions.Middleware`。仅针对 API 的策略应由应用中间件匹配 `/api` 或 `/api/` 前缀，再设置缓存响应头或应用 `LimitBody`。`Blueprint.Use` 和 `routes.IncludeMiddleware` 只包装端点，不覆盖路由匹配失败。请求体上限在读取时生效，不预读请求体，也不会自动将 404/405 替换为 413。
 
 SPA 兜底应通过 `NotFound` 接入，不要在 API 端点旁注册全局 `/*`。应用的失败响应 handler 决定哪些路径返回 JSON 错误、静态文件或页面，使兜底不参与方法匹配和路由冲突检查。可复用中间件见 [http/middleware](../middleware/README_CN.md)。
 
@@ -137,12 +150,13 @@ handler, err := routes.NewHandler(routeList, routes.HandlerOptions{})
 在 Blueprint 上启用严格 JSON 绑定后，可以为个别端点关闭。
 
 ```go
-api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+api := routes.NewBlueprint()
+api.StrictJSON(true)
 api.Post("/items", "Create item", createItem)
 api.Post("/webhook", "Receive event", receiveEvent, routes.StrictJSON(false))
 ```
 
-`Include` 和 `Add` 仅在路由未指定策略时继承父蓝图的设置。严格模式将未知字段映射为 `InvalidJSON`，包括默认匹配规则下的大小写错误和嵌套结构体中的未知字段。缺失字段仍取零值。JSON v2 的显式规则继续生效，`case:ignore` 允许其他拼写，`json:",embed"` 的兜底 map 按值类型接收额外字段。
+严格模式将未知字段映射为 `InvalidJSON`，包括默认匹配规则下的大小写错误和嵌套结构体中的未知字段。缺失字段仍取零值。JSON v2 的显式规则继续生效，`case:ignore` 允许其他拼写，`json:",embed"` 的兜底 map 按值类型接收额外字段。
 
 OpenAPI 对普通请求结构体按绑定策略描述额外字段，严格模式生成 `additionalProperties: false`。兜底 map 的值类型决定额外字段的 Schema。`case:ignore` 字段只公布标签中的标准拼写。手动解码的请求体、替换模型和自定义解码器接管的子树不继承宽松策略。自定义解码器的实际规则可通过 `JSONSchema` 声明。
 
@@ -186,7 +200,8 @@ OpenAPI 使用字段的底层类型，根据标签设置 `requestBody.required`�
 ### JSON 限制与自定义解码
 
 ```go
-api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{
+api := routes.NewBlueprint()
+api.JSONOptions(decoder.JSONOptions{
 	DisallowUnknownFields: true,
 	ValidateFields:        true,
 	RejectNull:            true,
@@ -194,7 +209,7 @@ api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{
 	MaxCollection:         100,
 	MaxStringLength:       4096,
 	MaxKeyLength:          128,
-}))
+})
 api.Post("/items", "Create item", createItem, routes.StrictJSON(false))
 api.Post("/events", "Receive event", receiveEvent,
 	routes.JSONOptions(decoder.JSONOptions{MaxDepth: 8}),
@@ -203,7 +218,7 @@ api.Post("/events", "Receive event", receiveEvent,
 )
 ```
 
-`JSONOptions` 整体替换继承的配置。零值关闭相应限制。负数上限会在注册时 panic，直接调用 `decoder.DecodeJSONBodyWithOptions` 时返回配置错误。选项按声明顺序生效，后续的 `StrictJSON` 或 `DefaultStrictJSON` 只改变未知字段策略。`Include` 和 `Add` 继承缺失的设置，解码器与配置独立继承。
+`api.JSONOptions` 和 `routes.JSONOptions` 会替换整份 JSON 配置，包括零值。传入 `decoder.JSONOptions{}` 可清空继承的限制。后续的 `StrictJSON` 只改变未知字段策略。解码器独立继承。负数上限会在配置蓝图或注册端点时 panic，直接调用 `decoder.DecodeJSONBodyWithOptions` 时返回配置错误。
 
 内置解码器将最外层对象或数组计为第一层。每个对象、数组独立计算成员数或元素数。字符串值与键名分别限制 JSON 反转义后的 UTF-8 字节数。`RejectNull` 对所有位置生效，包括忽略的成员和数组元素。强类型请求体本身始终禁止 null。
 
@@ -230,7 +245,7 @@ if field, ok := errors.AsType[*json.SemanticError](e); ok && errors.Is(field, de
 
 在 HTTP/1.x 长连接上，上传期间参数或请求体绑定失败时，强类型路由会请求启用全双工，让 `net/http` 在读完剩余请求体前返回 400、413 或 415。响应写入器的包装层需要支持 `EnableFullDuplex` 或通过 `Unwrap` 暴露底层写入器。HTTP/1.1 的单个分块未传完时，`net/http` 仍可能等待读取更多字节。请通过 `http.Server.ReadTimeout` 限制读取慢速上传的时间，包括返回响应后读取剩余正文的时间。
 
-`DefaultJSONDecoder` 和 `JSONDecoder` 接受 `func(*http.Request, any, decoder.JSONOptions) error`。Kit 先检查参数、请求体是否存在和媒体类型。解码器负责按最终配置解码恰好一个 JSON 值。目标参数是请求体指针的地址。遇到 JSON null 时，保持该指针为 nil。纯 JSON 请求类型为 `T` 或 `body` 字段类型为 `T`、`*T` 时，目标类型均为 `**T`。可选请求体缺失时，Kit 不调用解码器。调用 `decoder.DecodeJSONBodyWithOptions(r, dst, opts)` 可复用内置检查。包装错误时需保留请求取消和超限原因。
+`api.JSONDecoder` 和 `routes.JSONDecoder` 接受 `func(*http.Request, any, decoder.JSONOptions) error`。Kit 先检查参数、请求体是否存在和媒体类型。解码器负责按最终配置解码恰好一个 JSON 值。目标参数是请求体指针的地址。遇到 JSON null 时，保持该指针为 nil。纯 JSON 请求类型为 `T` 或 `body` 字段类型为 `T`、`*T` 时，目标类型均为 `**T`。可选请求体缺失时，Kit 不调用解码器。调用 `decoder.DecodeJSONBodyWithOptions(r, dst, opts)` 可复用内置检查。包装错误时需保留请求取消和超限原因。
 
 即使关闭 `ValidateFields`，OpenAPI 仍会推导必填成员。对内置解码器推导的请求模型，OpenAPI 会应用 `maxItems`、`maxProperties` 和非空约束。显式 `jsonschema:"nullable"` 与 `ValidateFields` 或 `RejectNull` 冲突时，生成失败。嵌套深度和字节上限不会转换为字符长度约束。替换解码器后，由应用使用 `JSONBody`、`JSONSchema` 或 `JSONSchemaAlias` 描述实际传输格式。文档选项不改变绑定行为。
 
@@ -288,26 +303,25 @@ type Problem struct {
 	RequestID string `json:"request_id"`
 }
 
-api := routes.NewBlueprint(
-	routes.DefaultMiddleware(middleware.RequestID),
-	routes.DefaultErrorSchema(routes.SchemaOf[Problem]("Problem")),
-	routes.DefaultErrorMapper(func(r *http.Request, err error) error {
-		id := middleware.RequestIDFromContext(r.Context())
-		if errors.Is(err, ErrConflict) {
-			return routes.JSONError(409, Problem{"conflict", id})
-		}
-		return routes.JSONError(500, Problem{"internal_error", id})
-	}),
-)
+api := routes.NewBlueprint()
+api.Use(middleware.RequestID)
+api.ErrorSchema(routes.SchemaOf[Problem]("Problem"))
+api.MapError(func(r *http.Request, err error) error {
+	id := middleware.RequestIDFromContext(r.Context())
+	if errors.Is(err, ErrConflict) {
+		return routes.JSONError(409, Problem{"conflict", id})
+	}
+	return routes.JSONError(500, Problem{"internal_error", id})
+})
 ```
 
-端点通过 `MapError` 和 `ErrorSchema` 覆盖默认值。显式 HTTP 错误保留状态码和响应体。映射器接收其他业务错误，结果或错误响应编码失败时接收 `*routes.EncodingError`，可通过 `errors.AsType` 检查原因。返回 nil 或无法识别的错误时发送内置 500。若编码失败的替代响应也无法编码，Kit 直接发送固定 500。响应提交后的写入错误无法重新映射。
+端点通过 `routes.MapError` 和 `routes.ErrorSchema` 覆盖默认值。显式 HTTP 错误保留状态码和响应体。映射器接收其他业务错误，结果或错误响应编码失败时接收 `*routes.EncodingError`，可通过 `errors.AsType` 检查原因。返回 nil 或无法识别的错误时发送内置 500。若编码失败的替代响应也无法编码，Kit 直接发送固定 500。响应提交后的写入错误无法重新映射。
 
 错误模型适用于自动声明的 `4XX`、`5XX`、400、413、415 和 500，显式声明优先。模型只影响文档。要统一错误信封，还应配置下文的绑定错误映射，以及直接写入响应的中间件和认证处理函数。
 
 ### 请求绑定错误
 
-用 `DefaultBindingErrorMapper` 为 Blueprint 设置默认映射，用 `MapBindingError` 在单个强类型端点覆盖。`Include` 和 `Add` 保留路由已有的映射。返回 `routes.Error` 或 `routes.JSONError` 自定义响应，返回 `nil` 使用框架内置响应。要复用默认映射，像下面这样显式调用它。
+用 `api.MapBindingError` 为 Blueprint 设置默认映射，用 `routes.MapBindingError` 在单个强类型端点覆盖。`Include` 和 `Add` 保留路由已有的映射。返回 `routes.Error` 或 `routes.JSONError` 自定义响应，返回 `nil` 使用框架内置响应。要复用默认映射，像下面这样显式调用它。
 
 ```go
 mapBindingError := func(_ *http.Request, f routes.BindingError) error {
@@ -316,7 +330,8 @@ mapBindingError := func(_ *http.Request, f routes.BindingError) error {
 	}
 	return nil
 }
-api := routes.NewBlueprint(routes.DefaultBindingErrorMapper(mapBindingError))
+api := routes.NewBlueprint()
+api.MapBindingError(mapBindingError)
 api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
 	routes.Use(middleware.LimitBody(1<<20)),
 	routes.MapBindingError(func(r *http.Request, f routes.BindingError) error {
@@ -410,7 +425,7 @@ api.WebSocket("/rooms/{roomID}", "Join a room",
 )
 ```
 
-路由中间件和认证先于参数绑定执行。路径、查询和请求头沿用 `Get` 的绑定规则。绑定失败时跳过处理函数，使用 `DefaultBindingErrorMapper` 或 `MapBindingError` 映射错误。声明请求体、配置端点 JSON 解码选项或使用 `SuccessStatus` 会在注册时 panic。
+路由中间件和认证先于参数绑定执行。路径、查询和请求头沿用 `Get` 的绑定规则。绑定失败时跳过处理函数，使用 `api.MapBindingError` 或 `routes.MapBindingError` 映射错误。声明请求体、配置端点 JSON 解码选项或使用 `SuccessStatus` 会在注册时 panic。
 
 处理函数接收中间件传入的原始 HTTP 写入器和请求，普通 GET 也会进入处理函数。检查访问权限和来源后，使用所选的 WebSocket 库校验握手并升级连接。Kit 调用处理函数后不再写入响应。消息限制、取消和连接关闭由应用管理。[http.Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown) 不会关闭或等待已接管的连接。
 
@@ -457,10 +472,9 @@ func authenticate(next http.Handler) http.Handler {
 	})
 }
 
-api := routes.NewBlueprint(
-	routes.DefaultAuth(routes.AuthRequired),
-	routes.DefaultMiddleware(authenticate),
-)
+api := routes.NewBlueprint()
+api.Auth(routes.AuthRequired)
+api.Use(authenticate)
 api.Get("/account", "Current account", accountHandler)
 err := routes.MountWithOptions(router, "", api.RoutesAt("/api"), routes.MountOptions{
 	Unauthorized: http.HandlerFunc(writeUnauthorized),

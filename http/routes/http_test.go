@@ -52,11 +52,12 @@ func TestWebSocketHandshake(t *testing.T) {
 	}, routes.OperationID("joinRoom"), routes.Use(middleware.RequestID),
 		routes.Security(routes.SecurityRequirement{{Name: "BearerAuth", Type: routes.SecurityHTTP, Scheme: "bearer"}}),
 		routes.EmptyResponse(http.StatusUpgradeRequired, "WebSocket required"))
-	api := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired),
-		routes.DefaultErrorSchema(routes.SchemaOf[problem]("Problem")),
-		routes.DefaultBindingErrorMapper(func(_ *http.Request, e routes.BindingError) error {
-			return routes.JSONError(400, problem{e.Name})
-		}))
+	api := routes.NewBlueprint()
+	api.Auth(routes.AuthRequired)
+	api.ErrorSchema(routes.SchemaOf[problem]("Problem"))
+	api.MapBindingError(func(_ *http.Request, e routes.BindingError) error {
+		return routes.JSONError(400, problem{e.Name})
+	})
 	api.Include("/api", child)
 	list := api.Routes()
 	h := mustHandler(t, list)
@@ -154,7 +155,8 @@ func TestNewHandlerRequestBoundary(t *testing.T) {
 			})
 		}
 	}
-	api := routes.NewBlueprint(routes.DefaultMiddleware(trace("endpoint")))
+	api := routes.NewBlueprint()
+	api.Use(trace("endpoint"))
 	api.Get("/items/{id}", "", func(_ context.Context, req struct {
 		ID string `path:"id"`
 	}) (string, error) {

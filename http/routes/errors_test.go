@@ -42,27 +42,26 @@ func TestTypedErrorPolicy(t *testing.T) {
 		return 0, fmt.Errorf("save: %w", conflict)
 	}
 	var calls int
-	api := routes.NewBlueprint(
-		routes.DefaultMiddleware(middleware.RequestID),
-		routes.DefaultErrorSchema(routes.SchemaOf[problem]("Problem")),
-		routes.DefaultBindingErrorMapper(func(r *http.Request, e routes.BindingError) error {
-			return routes.JSONError(400, problem{middleware.RequestIDFromContext(r.Context())})
-		}),
-		routes.DefaultErrorMapper(func(r *http.Request, err error) error {
-			calls++
-			body := problem{middleware.RequestIDFromContext(r.Context())}
-			if errors.Is(err, conflict) {
-				return routes.JSONError(409, body)
+	api := routes.NewBlueprint()
+	api.Use(middleware.RequestID)
+	api.ErrorSchema(routes.SchemaOf[problem]("Problem"))
+	api.MapBindingError(func(r *http.Request, e routes.BindingError) error {
+		return routes.JSONError(400, problem{middleware.RequestIDFromContext(r.Context())})
+	})
+	api.MapError(func(r *http.Request, err error) error {
+		calls++
+		body := problem{middleware.RequestIDFromContext(r.Context())}
+		if errors.Is(err, conflict) {
+			return routes.JSONError(409, body)
+		}
+		if _, ok := errors.AsType[*routes.EncodingError](err); ok {
+			if _, ok := errors.AsType[*json.SemanticError](err); !ok {
+				t.Fatalf("lost encoder cause: %v", err)
 			}
-			if _, ok := errors.AsType[*routes.EncodingError](err); ok {
-				if _, ok := errors.AsType[*json.SemanticError](err); !ok {
-					t.Fatalf("lost encoder cause: %v", err)
-				}
-				return routes.JSONError(500, body)
-			}
-			return nil
-		}),
-	)
+			return routes.JSONError(500, body)
+		}
+		return nil
+	})
 	child := routes.NewBlueprint()
 	child.Post("/item", "", handle, routes.OperationID("item"))
 	child.Post("/manual", "", handle, routes.OperationID("manual"), func(r *routes.Route) {

@@ -103,10 +103,9 @@ func (h *Handler) Routes() []routes.Route {
 	if h == nil {
 		panic("rbac auth: handler is nil")
 	}
-	authRoutes := routes.NewBlueprint(
-		routes.DefaultTags("auth"),
-		routes.DefaultAuth(routes.AuthPublic),
-	)
+	authRoutes := routes.NewBlueprint()
+	authRoutes.Tags("auth")
+	authRoutes.Auth(routes.AuthPublic)
 	authRoutes.Post("/login", "Login", h.handleLogin,
 		routes.OperationID("rbacLogin"),
 		routes.JSONBody(routes.SchemaOf[loginRequest]("RBACLoginRequest"), true),

@@ -85,10 +85,9 @@ func (h *Handler) Routes() []routes.Route {
 	}
 
 	opts := h.options
-	authRoutes := routes.NewBlueprint(
-		routes.DefaultTags("auth"),
-		routes.DefaultAuth(routes.AuthPublic),
-	)
+	authRoutes := routes.NewBlueprint()
+	authRoutes.Tags("auth")
+	authRoutes.Auth(routes.AuthPublic)
 	authRoutes.Post("/login", "Login", h.handleLogin,
 		routes.OperationID("authLogin"),
 		routes.JSONBody(routes.SchemaOf[loginRequest]("AuthLoginRequest"), true),
@@ -113,10 +112,9 @@ func (h *Handler) Routes() []routes.Route {
 		security, refresh,
 	)
 
-	sessions := routes.NewBlueprint(
-		routes.DefaultAuth(routes.AuthRequired),
-		routes.DefaultMiddleware(bearerMiddleware(h.validator, false)),
-	)
+	sessions := routes.NewBlueprint()
+	sessions.Auth(routes.AuthRequired)
+	sessions.Use(bearerMiddleware(h.validator, false))
 	bearer := routes.Security(authroute.Bearer())
 	sessions.Get("", "List sessions", h.handleListSessions,
 		routes.OperationID("authListSessions"),

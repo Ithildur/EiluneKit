@@ -64,16 +64,30 @@ type Route struct {
 // Clone returns a copy of r.
 // Clone 返回 r 的副本。
 func (r Route) Clone() Route {
-	out := r
-	out.Tags = slices.Clone(r.Tags)
-	out.Middleware = slices.Clone(r.Middleware)
-	out.Parameters = slices.Clone(r.Parameters)
-	if r.RequestBody != nil {
-		out.RequestBody = new(r.RequestBody.clone())
+	return r.clone(nil)
+}
+
+func (r Route) clone(d *routeDefaults) Route {
+	if d != nil {
+		d.applyPolicy(&r)
 	}
-	out.Responses = cloneResponses(r.Responses)
-	out.Security = cloneSecurity(r.Security)
-	return out
+	if d != nil && len(d.tags) > 0 {
+		r.Tags = slices.Concat(d.tags, r.Tags)
+	} else {
+		r.Tags = slices.Clone(r.Tags)
+	}
+	if d != nil && len(d.middleware) > 0 {
+		r.Middleware = slices.Concat(d.middleware, r.Middleware)
+	} else {
+		r.Middleware = slices.Clone(r.Middleware)
+	}
+	r.Parameters = slices.Clone(r.Parameters)
+	if r.RequestBody != nil {
+		r.RequestBody = new(r.RequestBody.clone())
+	}
+	r.Responses = cloneResponses(r.Responses)
+	r.Security = cloneSecurity(r.Security)
+	return r
 }
 
 // Mount registers routes on r.
@@ -109,6 +123,10 @@ type MountOptions struct {
 // 注册冲突与 [Mount] 一样会 panic。直接调用 chi 注册会绕过检查；
 // r.Routes() 不包含 chi 隐藏的 Mount 转发别名。
 func MountWithOptions(r chi.Router, prefix string, routes []Route, opts MountOptions) error {
+	return mount(r, prefix, routes, opts, nil)
+}
+
+func mount(r chi.Router, prefix string, routes []Route, opts MountOptions, d *routeDefaults) error {
 	if r == nil {
 		return fmt.Errorf("routes: nil chi.Router")
 	}
@@ -132,6 +150,9 @@ func MountWithOptions(r chi.Router, prefix string, routes []Route, opts MountOpt
 			return fmt.Errorf("routes: route[%d] %s %s: nil handler", i, method, path)
 		}
 
+		if d != nil {
+			d.applyPolicy(&raw)
+		}
 		handler := raw.Handler
 		if h, ok := handler.(typedHandler); ok {
 			if err := h.validatePath(path, withPathParameters(prefix, raw.Parameters)); err != nil {
@@ -160,7 +181,11 @@ func MountWithOptions(r chi.Router, prefix string, routes []Route, opts MountOpt
 	}
 
 	for _, rt := range prepared {
-		r.Method(rt.Method, rt.Path, wrap(rt.Handler, rt.Middleware))
+		handler := wrap(rt.Handler, rt.Middleware)
+		if d != nil {
+			handler = wrap(handler, d.middleware)
+		}
+		r.Method(rt.Method, rt.Path, handler)
 	}
 	return nil
 }
@@ -208,7 +233,11 @@ type exportRoute struct {
 // ExportJSON returns route metadata as JSON.
 // ExportJSON 返回 JSON 路由元数据。
 func ExportJSON(routes []Route) ([]byte, error) {
-	exported, err := buildExportRoutes(routes)
+	return exportJSON(routes, &routeDefaults{})
+}
+
+func exportJSON(routes []Route, d *routeDefaults) ([]byte, error) {
+	exported, err := buildExportRoutes(routes, d)
 	if err != nil {
 		return nil, err
 	}
@@ -218,12 +247,16 @@ func ExportJSON(routes []Route) ([]byte, error) {
 // ExportMarkdown returns a Markdown route table.
 // ExportMarkdown 返回 Markdown 路由表。
 func ExportMarkdown(routes []Route) (string, error) {
+	return exportMarkdown(routes, &routeDefaults{})
+}
+
+func exportMarkdown(routes []Route, d *routeDefaults) (string, error) {
 	lines := []string{
 		"| Method | Path | Summary | Auth | Tags |",
 		"|---|---|---|---|---|",
 	}
 
-	exported, err := buildExportRoutes(routes)
+	exported, err := buildExportRoutes(routes, d)
 	if err != nil {
 		return "", err
 	}
@@ -246,7 +279,7 @@ func ExportMarkdown(routes []Route) (string, error) {
 // WithTags returns routes with tags appended.
 // WithTags 返回追加 tags 后的路由副本。
 func WithTags(routes []Route, tags ...string) []Route {
-	out := cloneRoutes(routes)
+	out := cloneRoutes(routes, nil)
 	if len(tags) == 0 {
 		return out
 	}
@@ -260,7 +293,7 @@ func WithTags(routes []Route, tags ...string) []Route {
 // WithMiddleware returns routes with prepended middleware.
 // WithMiddleware 返回预置最外层中间件后的路由副本。
 func WithMiddleware(routes []Route, mws ...Middleware) []Route {
-	out := cloneRoutes(routes)
+	out := cloneRoutes(routes, nil)
 	if len(mws) == 0 {
 		return out
 	}
@@ -284,10 +317,14 @@ func WithMiddleware(routes []Route, mws ...Middleware) []Route {
 // 非空路径和前缀以单个斜线开头；前缀没有尾斜线。
 // 路径或前缀语法无效、组合后路径为空时 panic。
 func WithPrefix(prefix string, routes []Route) []Route {
+	return withPrefix(prefix, routes, nil)
+}
+
+func withPrefix(prefix string, routes []Route, d *routeDefaults) []Route {
 	if err := routepath.ValidatePrefix(prefix); err != nil {
 		panic("routes: " + err.Error())
 	}
-	out := cloneRoutes(routes)
+	out := cloneRoutes(routes, d)
 	for i := range out {
 		if err := routepath.Validate(out[i].Path); err != nil {
 			panic("routes: " + err.Error())
@@ -364,21 +401,21 @@ func sanitizeMarkdownCell(s string) string {
 	return strings.ReplaceAll(s, "|", "\\|")
 }
 
-func buildExportRoutes(routes []Route) ([]exportRoute, error) {
+func buildExportRoutes(routes []Route, d *routeDefaults) ([]exportRoute, error) {
 	exported := make([]exportRoute, 0, len(routes))
 	for i, raw := range routes {
 		path, err := routepath.Pattern(raw.Path)
 		if err != nil {
 			return nil, fmt.Errorf("routes: route[%d]: %w", i, err)
 		}
-		tags := slices.Clone(raw.Tags)
+		tags := slices.Concat(d.tags, raw.Tags)
 		slices.Sort(tags)
 		exported = append(exported, exportRoute{
 			Method:  strings.ToUpper(strings.TrimSpace(raw.Method)),
 			Path:    path,
 			Summary: raw.Summary,
 			Tags:    tags,
-			Auth:    cmp.Or(raw.Auth, AuthPublic),
+			Auth:    cmp.Or(raw.Auth, d.auth, AuthPublic),
 		})
 	}
 	slices.SortStableFunc(exported, func(a, b exportRoute) int {
@@ -387,14 +424,14 @@ func buildExportRoutes(routes []Route) ([]exportRoute, error) {
 	return exported, nil
 }
 
-func cloneRoutes(routes []Route) []Route {
+func cloneRoutes(routes []Route, d *routeDefaults) []Route {
 	if len(routes) == 0 {
 		return nil
 	}
 
 	out := make([]Route, len(routes))
 	for i := range routes {
-		out[i] = routes[i].Clone()
+		out[i] = routes[i].clone(d)
 	}
 	return out
 }

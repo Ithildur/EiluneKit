@@ -33,7 +33,8 @@ func TestMountApplicationAuthentication(t *testing.T) {
 				})
 			}
 			called := false
-			api := routes.NewBlueprint(routes.DefaultMiddleware(authenticate))
+			api := routes.NewBlueprint()
+			api.Use(authenticate)
 			api.Get("/protected", "Protected", func(ctx context.Context, _ struct{}) (struct{}, error) {
 				called = true
 				if ctx.Value(principalKey{}) != "account-1" {

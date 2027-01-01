@@ -54,9 +54,11 @@ func TestTypedRequest(t *testing.T) {
 		got = &req
 		return updateResponse{ID: req.ID, Name: req.Body.Name}, nil
 	}
-	child := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired))
+	child := routes.NewBlueprint()
+	child.Auth(routes.AuthRequired)
 	child.Put("/items/{id:[0-9]+}", "Update item", update)
-	parent := routes.NewBlueprint(routes.DefaultMiddleware(func(next http.Handler) http.Handler {
+	parent := routes.NewBlueprint()
+	parent.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("X-Trace") == "deny" {
 				next.ServeHTTP(w, r)
@@ -66,7 +68,7 @@ func TestTypedRequest(t *testing.T) {
 			ctx := context.WithValue(routes.WithAuthenticated(r.Context()), key{}, "ready")
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
-	}))
+	})
 	parent.Include("/tenants/{tenant}", child)
 	h := mustHandler(t, parent.Routes())
 	const target = "/tenants/acme/items/42"
@@ -149,7 +151,8 @@ func TestTypedRequestHeaders(t *testing.T) {
 }
 
 func TestBindingErrorMapping(t *testing.T) {
-	child := routes.NewBlueprint(routes.DefaultMiddleware(middleware.LimitBody(8)))
+	child := routes.NewBlueprint()
+	child.Use(middleware.LimitBody(8))
 	child.Put("/{tenant}/{id}", "", func(context.Context, updateRequest) (struct{}, error) {
 		t.Fatal("handler called after binding failed")
 		return struct{}{}, nil
@@ -165,7 +168,8 @@ func TestBindingErrorMapping(t *testing.T) {
 		return nil
 	})(&custom[0])
 
-	api := routes.NewBlueprint(routes.DefaultBindingErrorMapper(func(_ *http.Request, f routes.BindingError) error {
+	api := routes.NewBlueprint()
+	api.MapBindingError(func(_ *http.Request, f routes.BindingError) error {
 		if f.Source == routes.SourcePath && !errors.Is(f, strconv.ErrSyntax) {
 			t.Errorf("lost conversion error: %v", f.Err)
 		}
@@ -173,7 +177,7 @@ func TestBindingErrorMapping(t *testing.T) {
 			return nil
 		}
 		return routes.Error(422, string(f.Kind), string(f.Source)+"."+f.Name)
-	}))
+	})
 	api.Include("/api", child)
 	api.Add(custom...)
 	h := mustHandler(t, append(api.Routes(), child.Routes()...))
@@ -318,7 +322,8 @@ func TestStrictJSON(t *testing.T) {
 	child := routes.NewBlueprint()
 	child.Post("/strict", "", echo, routes.OperationID("strict"))
 	child.Post("/loose", "", echo, routes.OperationID("loose"), routes.StrictJSON(false))
-	api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+	api := routes.NewBlueprint()
+	api.StrictJSON(true)
 	api.Include("/api", child)
 	mixed := routes.NewBlueprint()
 	mixed.Post("/mixed", "", func(context.Context, struct {
@@ -808,7 +813,7 @@ func TestTypedDeclarations(t *testing.T) {
 		})
 	}
 	mustPanic(t, func() { routes.SuccessStatus(201)(&routes.Route{Handler: http.NotFoundHandler()}) })
-	mustPanic(t, func() { routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{MaxDepth: -1})) })
+	mustPanic(t, func() { routes.NewBlueprint().JSONOptions(decoder.JSONOptions{MaxDepth: -1}) })
 	mustPanic(t, func() { api.Post("/", "", noContent, routes.JSONOptions(decoder.JSONOptions{MaxKeyLength: -1})) })
 	api.Patch("/items/{id}", "", func(context.Context, updateRequest) (int, error) { return 0, nil })
 	if _, err := routes.NewHandler(api.RoutesAt("/{extra}/{tenant}"), routes.HandlerOptions{}); err != nil {

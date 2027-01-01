@@ -73,13 +73,12 @@ func quotaExceeded(w http.ResponseWriter, r *http.Request) {
         "export_quota_exceeded", "try again in one minute")
 }
 
-exports := routes.NewBlueprint(routes.DefaultMiddleware(
-    middleware.RateLimit(middleware.RateLimitOptions{
-        Requests: 10,
-        Window:   time.Minute,
-        OnLimit:  quotaExceeded,
-    }),
-))
+exports := routes.NewBlueprint()
+exports.Use(middleware.RateLimit(middleware.RateLimitOptions{
+    Requests: 10,
+    Window:   time.Minute,
+    OnLimit:  quotaExceeded,
+}))
 exports.Post("/exports", "Create export", createExport)
 ```
 

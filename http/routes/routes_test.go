@@ -57,18 +57,19 @@ func TestBlueprintComposition(t *testing.T) {
 			})
 		}
 	}
-	child := routes.NewBlueprint(
-		routes.DefaultTags("admin"),
-		routes.DefaultAuth(routes.AuthRequired),
-		routes.DefaultMiddleware(trace("child")),
-	)
+	child := routes.NewBlueprint()
+	child.Tags("admin")
+	child.Auth(routes.AuthRequired)
 	child.Get("/users", "List users", func(context.Context, struct{}) (struct{}, error) {
 		calls = append(calls, "handler")
 		return struct{}{}, nil
 	}, routes.Tags("users"), routes.Use(trace("route")))
 	child.Get("/public", "", noContent, routes.Auth(routes.AuthPublic))
-	parent := routes.NewBlueprint(routes.DefaultTags("api"), routes.DefaultMiddleware(trace("parent")))
+	child.Use(trace("child"))
+	parent := routes.NewBlueprint()
 	parent.Include("/v1", child, routes.IncludeMiddleware(trace("include")))
+	parent.Tags("api")
+	parent.Use(trace("parent"))
 
 	got := parent.Routes()
 	if len(got) != 2 || got[0].Path != "/v1/users" || got[0].Auth != routes.AuthRequired || got[1].Auth != routes.AuthPublic {
@@ -76,6 +77,10 @@ func TestBlueprintComposition(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got[0].Tags, []string{"api", "admin", "users"}) {
 		t.Fatalf("unexpected tags: %v", got[0].Tags)
+	}
+	table, err := parent.ExportMarkdown()
+	if err != nil || !strings.Contains(table, "| GET | /v1/users | List users | required | admin, api, users |") {
+		t.Fatalf("exported routes: %v\n%s", err, table)
 	}
 	mux := chi.NewRouter()
 	if err := parent.MountAt(mux, "/api"); err != nil {
@@ -86,6 +91,42 @@ func TestBlueprintComposition(t *testing.T) {
 	want := []string{"parent in", "include in", "child in", "route in", "handler", "route out", "child out", "include out", "parent out"}
 	if w.Code != http.StatusNoContent || !reflect.DeepEqual(calls, want) {
 		t.Fatalf("status %d, order %v; want %v", w.Code, calls, want)
+	}
+}
+
+func TestBlueprintSnapshots(t *testing.T) {
+	var child, parent routes.Blueprint
+	child.Get("", "", noContent)
+	parent.Include("/items", &child)
+	child.Auth(routes.AuthPublic)
+	parent.Include("/health", &child)
+	original := parent.Routes()
+
+	parent.Auth(routes.AuthRequired)
+	protected := parent.Routes()
+	mux := chi.NewRouter()
+	if err := parent.Mount(mux); err != nil {
+		t.Fatal(err)
+	}
+	parent.Auth(routes.AuthPublic)
+
+	for _, tc := range []struct {
+		name string
+		h    http.Handler
+		want int
+	}{
+		{"original", mustHandler(t, original), 204},
+		{"protected", mustHandler(t, protected), 401},
+		{"mounted", mux, 401},
+		{"current", mustHandler(t, parent.Routes()), 204},
+	} {
+		for path, want := range map[string]int{"/items": tc.want, "/health": 204} {
+			w := httptest.NewRecorder()
+			tc.h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			if w.Code != want {
+				t.Errorf("%s %s: got %d, want %d", tc.name, path, w.Code, want)
+			}
+		}
 	}
 }
 
@@ -177,13 +218,10 @@ func TestMountRequiresExplicitRootPath(t *testing.T) {
 	}
 }
 
-type cachedRoutes []routes.Route
-
-func (c cachedRoutes) RoutesAt(string) []routes.Route { return c }
-
 func TestBlueprintIncludeOwnsRoutes(t *testing.T) {
-	t.Run("cached child", func(t *testing.T) {
-		child := cachedRoutes{{Method: "GET", Path: "/", Auth: routes.AuthRequired, Handler: http.NotFoundHandler()}}
+	t.Run("auth override", func(t *testing.T) {
+		child := routes.NewBlueprint()
+		child.Add(routes.Route{Method: "GET", Path: "/", Auth: routes.AuthRequired, Handler: http.NotFoundHandler()})
 		routes.NewBlueprint().Include("", child, routes.IncludeAuth(routes.AuthPublic))
 		parent := routes.NewBlueprint()
 		parent.Include("", child)
@@ -201,7 +239,8 @@ func TestBlueprintIncludeOwnsRoutes(t *testing.T) {
 		t.Run(string(auth), func(t *testing.T) {
 			child := routes.NewBlueprint()
 			child.Get("/items", "", noContent, routes.Tags("child"), routes.Auth(auth))
-			parent := routes.NewBlueprint(routes.DefaultTags("parent"))
+			parent := routes.NewBlueprint()
+			parent.Tags("parent")
 			parent.Include("/first", child, routes.IncludeTags("included"), routes.IncludeAuth(routes.AuthRequired))
 			parent.Include("/second", child)
 			got := parent.Routes()

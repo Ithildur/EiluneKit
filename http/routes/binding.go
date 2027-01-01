@@ -54,10 +54,10 @@ func (e BindingError) Unwrap() error { return e.Err }
 // 绑定失败时不调用端点处理函数。
 type BindingErrorMapper func(*http.Request, BindingError) error
 
-// DefaultBindingErrorMapper applies to typed routes without their own mapper.
-// DefaultBindingErrorMapper 为未单独配置的强类型路由设置默认绑定错误映射。
-func DefaultBindingErrorMapper(fn BindingErrorMapper) BlueprintOption {
-	return func(c *routeDefaults) { c.mapBindingError = fn }
+// MapBindingError sets the default binding error mapper for typed routes.
+// MapBindingError 为强类型路由设置默认绑定错误映射。
+func (b *Blueprint) MapBindingError(fn BindingErrorMapper) {
+	b.defaults.mapBindingError = fn
 }
 
 // MapBindingError overrides the Blueprint default for one typed endpoint.

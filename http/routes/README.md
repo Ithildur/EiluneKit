@@ -4,9 +4,22 @@
 
 ## Usage
 
-Use `routes.Blueprint` to declare and compose endpoints, then pass the final route list to `routes.NewHandler`. `routes.Route` also accepts arbitrary `http.Handler` values. Apply `routes.WithPrefix` to each route slice, append the results in order and use `routes.Mount` to register them on an existing chi router.
+Declare routes with `routes.Blueprint`. Methods configure the group and route options configure individual endpoints. Use `routes.NewBlueprint()` or the zero value of `Blueprint` without any group settings.
 
-`Blueprint` methods take `path`, `summary`, a handler function or method value, then route options.
+```go
+api := routes.NewBlueprint()
+api.Tags("api")
+api.Get("/users", "List users", listUsers, routes.Tags("users"))
+return api.MountAt(router, "/v1")
+```
+
+Typed methods such as `Get` take a path, summary, handler and optional route options. You can configure the group before or after registering endpoints. `Routes`, `RoutesAt`, mounting and exporting use the settings at the time of the call. Earlier copies and mounted handlers stay unchanged.
+
+Use `parent.Include("/api", child)` to copy a child Blueprint's current routes and settings, or `parent.Add(list...)` to copy a route slice. A `routes.Route` accepts any `http.Handler`. Later edits to the child do not propagate to the parent.
+
+- Parent policies fill in missing settings. `parent.Auth(routes.AuthRequired)` respects an explicit `AuthPublic`. `routes.IncludeAuth` overrides authentication on every route in that copy.
+- Middleware runs from outermost to innermost in this order — parent, `IncludeMiddleware`, child, endpoint. Repeated `Use` calls preserve declaration order.
+- Tags accumulate in parent, child, endpoint, `IncludeTags` order.
 
 ## Complete HTTP handler
 
@@ -51,7 +64,7 @@ For optional JSON failure handlers and examples of replacing presets or adding b
 
 Construct the handler during startup. Later changes to the supplied slices do not reconfigure it; application handlers and middleware must themselves be safe for concurrent requests.
 
-Put request-boundary policies in `HandlerOptions.Middleware`. For an API-only policy, the application middleware should match `/api` or the `/api/` prefix before applying cache headers or `LimitBody`. `DefaultMiddleware` and `IncludeMiddleware` wrap endpoints only and do not cover routing failures. Body limits apply when reading; they do not pre-read a body or automatically replace 404/405 with 413.
+Put request-boundary policies in `HandlerOptions.Middleware`. For an API-only policy, the application middleware should match `/api` or the `/api/` prefix before applying cache headers or `LimitBody`. `Blueprint.Use` and `routes.IncludeMiddleware` wrap endpoints only and do not cover routing failures. Body limits apply when reading; they do not pre-read a body or automatically replace 404/405 with 413.
 
 Use `NotFound` for SPA fallback rather than registering a global `/*` alongside API endpoints. The application's failure handler decides which paths receive JSON errors, static files, or pages. This keeps fallback out of method matching and conflict checks. For reusable middleware, see [http/middleware](../middleware/README.md).
 
@@ -137,12 +150,13 @@ The application supplies `items`. A `PATCH /tenants/acme/items/42?notify=false` 
 To reject unknown JSON fields across a Blueprint, enable strict binding and opt out on individual endpoints as needed.
 
 ```go
-api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+api := routes.NewBlueprint()
+api.StrictJSON(true)
 api.Post("/items", "Create item", createItem)
 api.Post("/webhook", "Receive event", receiveEvent, routes.StrictJSON(false))
 ```
 
-`Include` and `Add` inherit the parent policy only when the route has none. Strict binding reports `InvalidJSON` for unknown fields, including case mismatches under the default matching rules and unknown members of nested structs. Omitted fields still retain zero values. Explicit JSON v2 rules still apply. `case:ignore` accepts alternate spellings, and a fallback map tagged `json:",embed"` accepts extra members of its value type.
+Strict binding reports `InvalidJSON` for unknown fields, including case mismatches under the default matching rules and unknown members of nested structs. Omitted fields still retain zero values. Explicit JSON v2 rules still apply. `case:ignore` accepts alternate spellings, and a fallback map tagged `json:",embed"` accepts extra members of its value type.
 
 OpenAPI follows the binding policy for ordinary request structs and sets `additionalProperties: false` in strict mode. A fallback map supplies the schema for extra members. OpenAPI lists only the canonical spelling for `case:ignore` fields. Manually decoded bodies, replacement models and subtrees handled by custom decoders keep their own schemas. Describe a custom decoder’s rules with `JSONSchema`.
 
@@ -186,7 +200,8 @@ OpenAPI describes the field's underlying type and sets `requestBody.required` fr
 ### JSON limits and custom decoding
 
 ```go
-api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{
+api := routes.NewBlueprint()
+api.JSONOptions(decoder.JSONOptions{
 	DisallowUnknownFields: true,
 	ValidateFields:        true,
 	RejectNull:            true,
@@ -194,7 +209,7 @@ api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{
 	MaxCollection:         100,
 	MaxStringLength:       4096,
 	MaxKeyLength:          128,
-}))
+})
 api.Post("/items", "Create item", createItem, routes.StrictJSON(false))
 api.Post("/events", "Receive event", receiveEvent,
 	routes.JSONOptions(decoder.JSONOptions{MaxDepth: 8}),
@@ -203,7 +218,7 @@ api.Post("/events", "Receive event", receiveEvent,
 )
 ```
 
-`JSONOptions` replaces the entire inherited configuration. A zero limit disables that limit. Negative limits panic during registration and return a configuration error from `decoder.DecodeJSONBodyWithOptions`. Options run in declaration order. A later `StrictJSON` or `DefaultStrictJSON` changes only unknown-field handling. `Include` and `Add` inherit missing settings, with the decoder selected independently of the options.
+`api.JSONOptions` and `routes.JSONOptions` replace all JSON settings, including zero values. Pass `decoder.JSONOptions{}` to clear inherited limits. A subsequent `StrictJSON` changes only unknown-field handling. The decoder is inherited independently. Negative limits panic when configuring the group or registering an endpoint and return a configuration error from `decoder.DecodeJSONBodyWithOptions`.
 
 The built-in decoder counts the outer object or array as depth one. Each object and array has its own member or element limit. String values and keys have separate UTF-8 byte limits after unescaping. `RejectNull` applies everywhere, including ignored members and array elements. A typed body itself must always be non-null.
 
@@ -230,7 +245,7 @@ After binding fails, Kit checks only the bytes already received. A duplicate key
 
 On HTTP/1.x keep-alive connections, typed routes request full duplex when parameter or body binding fails during an upload. This lets `net/http` return a 400, 413 or 415 before draining the remaining body. Response writer wrappers must support `EnableFullDuplex` or expose the underlying writer through `Unwrap` for this to work. `net/http` may still wait for more bytes within an unfinished HTTP/1.1 chunk. Set `http.Server.ReadTimeout` to bound the time spent reading a slow upload, including any drain after the response.
 
-`DefaultJSONDecoder` and `JSONDecoder` accept a `func(*http.Request, any, decoder.JSONOptions) error`. Kit checks parameters, body presence and media type before calling it. Decode exactly one value into the supplied destination and enforce the resolved options. The destination is a pointer to a body pointer. Leave the body pointer nil for JSON null. For a JSON-only request of type `T` or a `body` field of type `T` or `*T`, the destination is `**T`. Kit skips the decoder when an optional body is absent. Delegate to `decoder.DecodeJSONBodyWithOptions(r, dst, opts)` to retain built-in checks. Preserve cancellation and size errors when wrapping them.
+`api.JSONDecoder` and `routes.JSONDecoder` accept a `func(*http.Request, any, decoder.JSONOptions) error`. Kit checks parameters, body presence and media type before calling it. Decode exactly one value into the supplied destination and enforce the resolved options. The destination is a pointer to a body pointer. Leave the body pointer nil for JSON null. For a JSON-only request of type `T` or a `body` field of type `T` or `*T`, the destination is `**T`. Kit skips the decoder when an optional body is absent. Delegate to `decoder.DecodeJSONBodyWithOptions(r, dst, opts)` to retain built-in checks. Preserve cancellation and size errors when wrapping them.
 
 OpenAPI infers required members even when `ValidateFields` is off. It applies `maxItems`, `maxProperties` and non-null constraints to inferred requests using the built-in decoder. An explicit `jsonschema:"nullable"` that conflicts with `ValidateFields` or `RejectNull` fails generation. Nesting depth and byte limits have no direct character-length equivalent. A replacement decoder owns its wire contract. Describe it with `JSONBody`, `JSONSchema` or `JSONSchemaAlias`. Documentation options do not change binding.
 
@@ -288,26 +303,25 @@ type Problem struct {
 	RequestID string `json:"request_id"`
 }
 
-api := routes.NewBlueprint(
-	routes.DefaultMiddleware(middleware.RequestID),
-	routes.DefaultErrorSchema(routes.SchemaOf[Problem]("Problem")),
-	routes.DefaultErrorMapper(func(r *http.Request, err error) error {
-		id := middleware.RequestIDFromContext(r.Context())
-		if errors.Is(err, ErrConflict) {
-			return routes.JSONError(409, Problem{"conflict", id})
-		}
-		return routes.JSONError(500, Problem{"internal_error", id})
-	}),
-)
+api := routes.NewBlueprint()
+api.Use(middleware.RequestID)
+api.ErrorSchema(routes.SchemaOf[Problem]("Problem"))
+api.MapError(func(r *http.Request, err error) error {
+	id := middleware.RequestIDFromContext(r.Context())
+	if errors.Is(err, ErrConflict) {
+		return routes.JSONError(409, Problem{"conflict", id})
+	}
+	return routes.JSONError(500, Problem{"internal_error", id})
+})
 ```
 
-Use `MapError` and `ErrorSchema` for endpoint overrides. Explicit HTTP errors keep their status and body. The mapper receives other handler errors and `*routes.EncodingError` when a result or error body fails to encode. Inspect the cause with `errors.AsType`. Returning nil or an unrecognized error sends the built-in 500. If encoding the replacement for an encoding failure also fails, Kit sends its fixed 500 directly. An error after the response has been committed cannot be remapped.
+Use `routes.MapError` and `routes.ErrorSchema` for endpoint overrides. Explicit HTTP errors keep their status and body. The mapper receives other handler errors and `*routes.EncodingError` when a result or error body fails to encode. Inspect the cause with `errors.AsType`. Returning nil or an unrecognized error sends the built-in 500. If encoding the replacement for an encoding failure also fails, Kit sends its fixed 500 directly. An error after the response has been committed cannot be remapped.
 
 The schema applies to automatic `4XX`, `5XX`, 400, 413, 415 and 500 declarations where present. Explicit declarations take precedence. It only affects documentation. For a uniform envelope, also configure the binding mapper below and any middleware or authentication handlers that write responses directly.
 
 ### Request binding errors
 
-Set a Blueprint default with `DefaultBindingErrorMapper` and override it on a typed endpoint with `MapBindingError`. `Include` and `Add` preserve a route’s existing mapper. Return `routes.Error` or `routes.JSONError` to customize the response or `nil` for the built-in response. To reuse the default mapper, call it explicitly as shown below.
+Set a Blueprint default with `api.MapBindingError` and override it on a typed endpoint with `routes.MapBindingError`. `Include` and `Add` preserve a route’s existing mapper. Return `routes.Error` or `routes.JSONError` to customize the response or `nil` for the built-in response. To reuse the default mapper, call it explicitly as shown below.
 
 ```go
 mapBindingError := func(_ *http.Request, f routes.BindingError) error {
@@ -316,7 +330,8 @@ mapBindingError := func(_ *http.Request, f routes.BindingError) error {
 	}
 	return nil
 }
-api := routes.NewBlueprint(routes.DefaultBindingErrorMapper(mapBindingError))
+api := routes.NewBlueprint()
+api.MapBindingError(mapBindingError)
 api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
 	routes.Use(middleware.LimitBody(1<<20)),
 	routes.MapBindingError(func(r *http.Request, f routes.BindingError) error {
@@ -410,7 +425,7 @@ api.WebSocket("/rooms/{roomID}", "Join a room",
 )
 ```
 
-Route middleware and authentication run before parameter binding. The same path, query and header rules as `Get` apply. A binding failure skips the handler and uses `DefaultBindingErrorMapper` or `MapBindingError`. Request body declarations, JSON decoder options and `SuccessStatus` panic at registration.
+Route middleware and authentication run before parameter binding. The same path, query and header rules as `Get` apply. A binding failure skips the handler and uses `api.MapBindingError` or `routes.MapBindingError`. Request body declarations, JSON decoder options and `SuccessStatus` panic at registration.
 
 The handler receives the original HTTP writer and request from the middleware chain, including for ordinary GET requests. Check access and origin, then use your WebSocket library to validate the handshake and upgrade the connection. Kit writes nothing after calling the handler. The application owns message limits, cancellation and connection closure. [http.Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown) does not close or wait for hijacked connections.
 
@@ -457,10 +472,9 @@ func authenticate(next http.Handler) http.Handler {
 	})
 }
 
-api := routes.NewBlueprint(
-	routes.DefaultAuth(routes.AuthRequired),
-	routes.DefaultMiddleware(authenticate),
-)
+api := routes.NewBlueprint()
+api.Auth(routes.AuthRequired)
+api.Use(authenticate)
 api.Get("/account", "Current account", accountHandler)
 err := routes.MountWithOptions(router, "", api.RoutesAt("/api"), routes.MountOptions{
 	Unauthorized: http.HandlerFunc(writeUnauthorized),

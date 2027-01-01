@@ -23,10 +23,10 @@ type EncodingError struct {
 func (e *EncodingError) Error() string { return "routes: encode JSON response: " + e.Err.Error() }
 func (e *EncodingError) Unwrap() error { return e.Err }
 
-// DefaultErrorMapper applies to typed routes without their own mapper.
-// DefaultErrorMapper 为未指定错误映射的强类型路由设置默认值。
-func DefaultErrorMapper(fn ErrorMapper) BlueprintOption {
-	return func(c *routeDefaults) { c.mapError = fn }
+// MapError sets the default error mapper for typed routes.
+// MapError 为强类型路由设置默认错误映射。
+func (b *Blueprint) MapError(fn ErrorMapper) {
+	b.defaults.mapError = fn
 }
 
 // MapError overrides the error mapper on one typed endpoint. A nil mapper inherits the default.
@@ -56,16 +56,14 @@ func (cfg typedOptions) writeJSON(w http.ResponseWriter, r *http.Request, status
 	httproute.WriteInternalError(w)
 }
 
-// DefaultErrorSchema sets the schema of automatically declared typed error responses.
-// It does not change runtime responses.
-// DefaultErrorSchema 设置强类型路由自动声明的错误响应模型，不改变实际响应。
-func DefaultErrorSchema(schema SchemaRef) BlueprintOption {
-	return func(c *routeDefaults) {
-		if schema.Type == nil {
-			panic("routes: error schema type is required")
-		}
-		c.errorSchema = schema
+// ErrorSchema sets the default schema for automatic error responses.
+// A nil schema type panics. Runtime responses are unchanged.
+// ErrorSchema 设置自动声明错误响应的默认模型，不改变实际响应。模型类型为空时 panic。
+func (b *Blueprint) ErrorSchema(schema SchemaRef) {
+	if schema.Type == nil {
+		panic("routes: error schema type is required")
 	}
+	b.defaults.errorSchema = schema
 }
 
 // ErrorSchema overrides the automatic error schema. Explicit responses take precedence.

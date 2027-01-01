@@ -32,7 +32,8 @@ func BenchmarkSharedRequestSchemas(b *testing.B) {
 	type four = pair[pair[pair[pair[string]]]]
 	type eight = pair[pair[pair[pair[four]]]]
 	type twelve = pair[pair[pair[pair[eight]]]]
-	api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+	api := routes.NewBlueprint()
+	api.StrictJSON(true)
 	api.Post("/", "", func(context.Context, twelve) (struct{}, error) {
 		return struct{}{}, nil
 	}, routes.OperationID("pair"))

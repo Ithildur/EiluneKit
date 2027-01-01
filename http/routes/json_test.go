@@ -37,7 +37,8 @@ func TestEarlyJSONRejectionOnKeepAlive(t *testing.T) {
 			Enabled bool `json:"enabled"`
 		} `json:"rows,omitempty"`
 	}
-	api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{RejectNull: true}))
+	api := routes.NewBlueprint()
+	api.JSONOptions(decoder.JSONOptions{RejectNull: true})
 	api.Post("/", "", func(_ context.Context, in input) (int, error) { return in.N, nil })
 	api.Post("/fields", "", func(_ context.Context, in input) (int, error) { return in.N, nil },
 		routes.JSONOptions(decoder.JSONOptions{ValidateFields: true}))
@@ -128,9 +129,10 @@ func TestJSONBodyBinding(t *testing.T) {
 		ID   int      `path:"id"`
 		Body *options `body:"json,optional"`
 	}
-	api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{
+	api := routes.NewBlueprint()
+	api.JSONOptions(decoder.JSONOptions{
 		DisallowUnknownFields: true, ValidateFields: true, MaxCollection: 2,
-	}))
+	})
 	api.Post("/options/{id}", "", func(_ context.Context, req request) (int, error) {
 		if req.Body == nil {
 			return -1, nil
@@ -207,20 +209,21 @@ func TestTypedJSONFields(t *testing.T) {
 	child := routes.NewBlueprint()
 	child.Post("/{id}", "", handle, routes.OperationID("validate"))
 	child.Post("/{id}/default", "", handle, routes.OperationID("reset"), routes.JSONOptions(decoder.JSONOptions{}))
-	api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{ValidateFields: true}),
-		routes.DefaultBindingErrorMapper(func(_ *http.Request, e routes.BindingError) error {
-			if e.Kind != routes.InvalidJSON || e.Source != routes.SourceBody || !errors.Is(e, decoder.ErrInvalidJSON) {
-				t.Fatalf("binding: %+v", e)
+	api := routes.NewBlueprint()
+	api.JSONOptions(decoder.JSONOptions{ValidateFields: true})
+	api.MapBindingError(func(_ *http.Request, e routes.BindingError) error {
+		if e.Kind != routes.InvalidJSON || e.Source != routes.SourceBody || !errors.Is(e, decoder.ErrInvalidJSON) {
+			t.Fatalf("binding: %+v", e)
+		}
+		if errors.Is(e, decoder.ErrMissingField) {
+			field, ok := errors.AsType[*json.SemanticError](e)
+			if !ok {
+				t.Fatalf("missing location: %v", e.Err)
 			}
-			if errors.Is(e, decoder.ErrMissingField) {
-				field, ok := errors.AsType[*json.SemanticError](e)
-				if !ok {
-					t.Fatalf("missing location: %v", e.Err)
-				}
-				return routes.JSONError(422, field.JSONPointer)
-			}
-			return nil
-		}))
+			return routes.JSONError(422, field.JSONPointer)
+		}
+		return nil
+	})
 	api.Include("/items", child)
 	list := api.Routes()
 	h := mustHandler(t, list)
@@ -269,11 +272,17 @@ func TestTypedJSONOptions(t *testing.T) {
 	child.Post("/reset", "", echo, routes.OperationID("reset"), routes.JSONOptions(decoder.JSONOptions{}))
 	child.Post("/large", "", echo, routes.OperationID("large"),
 		routes.JSONOptions(decoder.JSONOptions{MaxCollection: 3}), routes.StrictJSON(true))
-	api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{
-		RejectNull: true, MaxCollection: 2, MaxDepth: 8, MaxStringLength: 8, MaxKeyLength: 8,
-	}), routes.DefaultStrictJSON(true))
+	api := routes.NewBlueprint()
 	api.Include("/api", child)
+	api.JSONOptions(decoder.JSONOptions{
+		RejectNull: true, MaxCollection: 2, MaxDepth: 8, MaxStringLength: 8, MaxKeyLength: 8,
+	})
+	api.StrictJSON(true)
 	list := api.Routes()
+	api.JSONOptions(decoder.JSONOptions{})
+	if w := postJSON(mustHandler(t, api.Routes()), "/api/strict", `{"extra":null}`); w.Code != 200 {
+		t.Fatalf("reset did not replace the group policy: %d %s", w.Code, w.Body)
+	}
 	h := mustHandler(t, list)
 	doc := generateTypedOpenAPI(t, list)
 	routes.JSONOptions(decoder.JSONOptions{})(&list[0])
@@ -412,7 +421,8 @@ func TestJSONSchemaFieldSelection(t *testing.T) {
 			Fields leaf `json:",embed"`
 		} `body:"json"`
 	}
-	api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+	api := routes.NewBlueprint()
+	api.StrictJSON(true)
 	api.Post("/record", "", func(_ context.Context, v record) (record, error) { return v, nil }, routes.OperationID("record"))
 	api.Post("/raw", "", func(_ context.Context, v envelope) (envelope, error) { return v, nil }, routes.OperationID("raw"))
 	api.Post("/mixed", "", func(_ context.Context, v mixed) (leaf, error) { return v.Body.Fields, nil }, routes.OperationID("mixed"))
@@ -478,7 +488,9 @@ func TestJSONDecoder(t *testing.T) {
 	}
 	opts := decoder.JSONOptions{RejectNull: true, ValidateFields: true, MaxDepth: 2}
 	calls := 0
-	api := routes.NewBlueprint(routes.DefaultJSONOptions(opts), routes.DefaultJSONDecoder(func(r *http.Request, dst any, got decoder.JSONOptions) error {
+	api := routes.NewBlueprint()
+	api.JSONOptions(opts)
+	api.JSONDecoder(func(r *http.Request, dst any, got decoder.JSONOptions) error {
 		calls++
 		if got != opts {
 			t.Fatalf("options = %+v", got)
@@ -487,7 +499,7 @@ func TestJSONDecoder(t *testing.T) {
 			t.Fatalf("decoder destination = %T, want **payload", dst)
 		}
 		return decoder.DecodeJSONBodyWithOptions(r, dst, got)
-	}))
+	})
 	child := routes.NewBlueprint()
 	child.Post("/mixed/{id}", "", func(_ context.Context, v mixed) (int, error) { return v.ID, nil }, routes.OperationID("mixed"))
 	child.Post("/stream", "", func(_ context.Context, req struct {
@@ -574,7 +586,8 @@ func TestJSONOmission(t *testing.T) {
 		Active   bool     `json:"active,omitempty"`
 		Count    int      `json:"count,omitzero"`
 	}
-	api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
+	api := routes.NewBlueprint()
+	api.StrictJSON(true)
 	api.Post("/", "", func(_ context.Context, v model) (model, error) {
 		v.Double = new((*string)(nil))
 		return v, nil

@@ -63,7 +63,8 @@ func TestMountRejectsConflictingRoutes(t *testing.T) {
 
 func TestMountCannotOverwriteAuthentication(t *testing.T) {
 	mux := chi.NewRouter()
-	private := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired))
+	private := routes.NewBlueprint()
+	private.Auth(routes.AuthRequired)
 	private.Get("/account", "", noContent)
 	if err := private.MountAt(mux, "/api"); err != nil {
 		t.Fatal(err)

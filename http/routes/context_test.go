@@ -20,13 +20,14 @@ func TestHTTPResponse(t *testing.T) {
 	type input struct {
 		ID string `path:"id"`
 	}
-	api := routes.NewBlueprint(routes.DefaultMiddleware(func(next http.Handler) http.Handler {
+	api := routes.NewBlueprint()
+	api.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add("Set-Cookie", "outer=ok")
 			w.Header().Set("X-Source", "middleware")
 			next.ServeHTTP(w, r.WithContext(routes.WithAuthenticated(r.Context())))
 		})
-	}))
+	})
 	api.Put("/items/{id}", "", func(ctx context.Context, req input) (float64, error) {
 		child, cancel := context.WithCancel(ctx)
 		defer cancel()

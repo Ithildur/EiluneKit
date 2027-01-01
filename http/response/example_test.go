@@ -53,7 +53,8 @@ func ExampleNotFound() {
 }
 
 func ExampleUnauthorized_custom() {
-	api := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired))
+	api := routes.NewBlueprint()
+	api.Auth(routes.AuthRequired)
 	api.Get("/account", "", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
 	h, err := routes.NewHandler(api.Routes(), routes.HandlerOptions{
 		NotFound: response.NotFound(),

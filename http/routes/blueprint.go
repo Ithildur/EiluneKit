@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/Ithildur/EiluneKit/internal/routepath"
@@ -8,52 +9,45 @@ import (
 )
 
 // Blueprint registers typed endpoints and composes routes at startup.
-// Blueprint 在启动时注册强类型端点并组合路由。
+// Its zero value is ready to use. Defaults apply to the entire group when
+// copying, mounting or exporting routes. Earlier copies and mounts are unchanged.
+// Blueprint 在启动时注册强类型端点并组合路由。零值可用。复制、挂载或导出时，
+// 当前默认配置作用于整组路由，不影响此前生成的副本和已挂载的处理函数。
 type Blueprint struct {
 	routes   []Route
 	defaults routeDefaults
 }
 
-// BlueprintOption configures defaults for routes added to a Blueprint.
-// BlueprintOption 配置 Blueprint 中新增路由的默认值。
-type BlueprintOption func(*routeDefaults)
-
 type routeDefaults struct {
 	jsonPolicy
 	tags            []string
 	auth            AuthRequirement
-	hasAuth         bool
 	middleware      []Middleware
 	mapBindingError BindingErrorMapper
 	mapError        ErrorMapper
 	errorSchema     SchemaRef
 }
 
-// DefaultTags prepends tags to routes added to a Blueprint.
-// DefaultTags 为 Blueprint 中新增路由预置 tags。
-func DefaultTags(tags ...string) BlueprintOption {
-	return func(c *routeDefaults) {
-		c.tags = append(c.tags, tags...)
-	}
+// NewBlueprint returns an empty Blueprint.
+// NewBlueprint 返回空 Blueprint。
+func NewBlueprint() *Blueprint { return new(Blueprint) }
+
+// Tags adds group tags in declaration order, before endpoint tags.
+// Tags 按声明顺序添加组标签，排在端点标签之前。
+func (b *Blueprint) Tags(tags ...string) {
+	b.defaults.tags = append(b.defaults.tags, tags...)
 }
 
-// DefaultAuth sets the default auth requirement.
-// AuthRequired routes require authenticated context at runtime.
-// DefaultAuth 设置默认认证要求。
-// AuthRequired 路由运行时要求已认证 context。
-func DefaultAuth(auth AuthRequirement) BlueprintOption {
-	return func(c *routeDefaults) {
-		c.auth = auth
-		c.hasAuth = true
-	}
+// Auth sets the requirement for routes without one.
+// Auth 为未指定认证要求的路由设置默认值。
+func (b *Blueprint) Auth(auth AuthRequirement) {
+	b.defaults.auth = auth
 }
 
-// DefaultMiddleware prepends middleware to routes added to a Blueprint.
-// DefaultMiddleware 为 Blueprint 中新增路由预置最外层中间件。
-func DefaultMiddleware(mw ...Middleware) BlueprintOption {
-	return func(c *routeDefaults) {
-		c.middleware = append(c.middleware, mw...)
-	}
+// Use adds outer middleware in declaration order.
+// Use 按声明顺序添加外层中间件。
+func (b *Blueprint) Use(mw ...Middleware) {
+	b.defaults.middleware = append(b.defaults.middleware, mw...)
 }
 
 // RouteOption modifies a route. Preserve Handler on typed routes and use [Use] for middleware.
@@ -86,47 +80,36 @@ func Use(mw ...Middleware) RouteOption {
 	}
 }
 
-// IncludeOption modifies child routes during Include.
-// IncludeOption 在 Include 时修改子路由。
-type IncludeOption func(*routeDefaults)
+// IncludeOption modifies only the copies made by one call to [Blueprint.Include].
+// IncludeOption 只修改本次 [Blueprint.Include] 生成的路由副本。
+type IncludeOption func(*includeOptions)
+
+type includeOptions struct {
+	tags       []string
+	auth       *AuthRequirement
+	middleware []Middleware
+}
 
 // IncludeTags appends tags to included routes.
-// IncludeTags 为 include 的路由追加 tags。
+// IncludeTags 在子路由的标签之后追加标签。
 func IncludeTags(tags ...string) IncludeOption {
-	return func(c *routeDefaults) {
+	return func(c *includeOptions) {
 		c.tags = append(c.tags, tags...)
 	}
 }
 
-// IncludeAuth sets the auth requirement on included routes.
-// AuthRequired routes require authenticated context at runtime.
-// IncludeAuth 为 include 的路由设置认证要求。
-// AuthRequired 路由运行时要求已认证 context。
+// IncludeAuth overrides even explicitly declared authentication requirements.
+// IncludeAuth 覆盖子路由的认证要求，包括端点显式声明的值。
 func IncludeAuth(auth AuthRequirement) IncludeOption {
-	return func(c *routeDefaults) {
-		c.auth = auth
-		c.hasAuth = true
-	}
+	return func(c *includeOptions) { c.auth = &auth }
 }
 
 // IncludeMiddleware prepends middleware to included routes.
-// IncludeMiddleware 为 include 的路由预置最外层中间件。
+// IncludeMiddleware 在子路由的中间件外层添加中间件。
 func IncludeMiddleware(mw ...Middleware) IncludeOption {
-	return func(c *routeDefaults) {
+	return func(c *includeOptions) {
 		c.middleware = append(c.middleware, mw...)
 	}
-}
-
-// NewBlueprint returns an empty Blueprint.
-// NewBlueprint 返回空 Blueprint。
-func NewBlueprint(opts ...BlueprintOption) *Blueprint {
-	var cfg routeDefaults
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-	return &Blueprint{defaults: cfg}
 }
 
 // Add adds routes.
@@ -136,48 +119,42 @@ func NewBlueprint(opts ...BlueprintOption) *Blueprint {
 // Blueprint 会保留自己的副本。
 // 非空路径未以单个斜线开头或含首尾空白时 panic。
 func (b *Blueprint) Add(routeList ...Route) {
-	owned := cloneRoutes(routeList)
-	for i := range owned {
-		if err := routepath.Validate(owned[i].Path); err != nil {
+	for i := range routeList {
+		if err := routepath.Validate(routeList[i].Path); err != nil {
 			panic("routes: " + err.Error())
 		}
-		owned[i] = b.withDefaults(owned[i])
 	}
-	b.routes = append(b.routes, owned...)
+	b.routes = slices.Grow(b.routes, len(routeList))
+	for i := range routeList {
+		b.routes = append(b.routes, routeList[i].Clone())
+	}
 }
 
-func (b *Blueprint) withDefaults(route Route) Route {
-	if len(b.defaults.tags) > 0 {
-		route.Tags = slices.Concat(b.defaults.tags, route.Tags)
+func (d *routeDefaults) applyPolicy(r *Route) {
+	r.Auth = cmp.Or(r.Auth, d.auth)
+	h, ok := r.Handler.(typedHandler)
+	if !ok {
+		return
 	}
-	if b.defaults.hasAuth && route.Auth == "" {
-		route.Auth = b.defaults.auth
+	h.inheritJSON(d.jsonPolicy)
+	if h.mapBindingError == nil {
+		h.mapBindingError = d.mapBindingError
 	}
-	if len(b.defaults.middleware) > 0 {
-		route.Middleware = slices.Concat(b.defaults.middleware, route.Middleware)
+	if h.mapError == nil {
+		h.mapError = d.mapError
 	}
-	if h, ok := route.Handler.(typedHandler); ok {
-		if h.mapBindingError == nil {
-			h.mapBindingError = b.defaults.mapBindingError
-		}
-		h.inheritJSON(b.defaults.jsonPolicy)
-		if h.mapError == nil {
-			h.mapError = b.defaults.mapError
-		}
-		if h.errorSchema.Type == nil {
-			h.errorSchema = b.defaults.errorSchema
-		}
-		route.Handler = h
+	if h.errorSchema.Type == nil {
+		h.errorSchema = d.errorSchema
 	}
-	return route
+	r.Handler = h
 }
 
-// Include adds child routes under prefix.
-// Prefix follows [WithPrefix]; invalid prefixes and empty combined paths panic.
-// Include 在 prefix 下添加子路由。
-// prefix 遵循 [WithPrefix] 的规则；无效前缀或组合后路径为空时 panic。
-func (b *Blueprint) Include(prefix string, child interface{ RoutesAt(string) []Route }, opts ...IncludeOption) {
-	var cfg routeDefaults
+// Include copies a child Blueprint with its current defaults under prefix.
+// Invalid prefixes and empty combined paths panic as in [WithPrefix].
+// Include 在 prefix 下复制子蓝图的路由，使用子蓝图此时的默认配置。
+// 无效前缀或组合后路径为空时会像 [WithPrefix] 一样 panic。
+func (b *Blueprint) Include(prefix string, child *Blueprint, opts ...IncludeOption) {
+	var cfg includeOptions
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -185,21 +162,15 @@ func (b *Blueprint) Include(prefix string, child interface{ RoutesAt(string) []R
 	}
 
 	routeList := child.RoutesAt(prefix)
-	// Only Blueprint guarantees fresh copies.
-	// 只有 Blueprint 保证返回独立副本。
-	if _, ok := child.(*Blueprint); !ok {
-		routeList = cloneRoutes(routeList)
-	}
 	for i := range routeList {
 		route := &routeList[i]
 		route.Tags = append(route.Tags, cfg.tags...)
-		if cfg.hasAuth {
-			route.Auth = cfg.auth
+		if cfg.auth != nil {
+			route.Auth = *cfg.auth
 		}
 		if len(cfg.middleware) > 0 {
 			route.Middleware = slices.Concat(cfg.middleware, route.Middleware)
 		}
-		*route = b.withDefaults(*route)
 	}
 	b.routes = append(b.routes, routeList...)
 }
@@ -207,7 +178,7 @@ func (b *Blueprint) Include(prefix string, child interface{ RoutesAt(string) []R
 // Routes returns a copy of the routes.
 // Routes 返回路由副本。
 func (b *Blueprint) Routes() []Route {
-	return cloneRoutes(b.routes)
+	return cloneRoutes(b.routes, &b.defaults)
 }
 
 // RoutesAt returns route copies with prefix applied according to [WithPrefix].
@@ -217,7 +188,7 @@ func (b *Blueprint) Routes() []Route {
 // 将返回的路由同时用于挂载和 API 契约生成。
 // 未绑定的前缀参数默认为必填字符串。
 func (b *Blueprint) RoutesAt(prefix string) []Route {
-	return WithPrefix(prefix, b.routes)
+	return withPrefix(prefix, b.routes, &b.defaults)
 }
 
 // Mount registers the routes on router.
@@ -233,17 +204,17 @@ func (b *Blueprint) Mount(router chi.Router) error {
 // MountAt 在 prefix 下注册路由，路径规则遵循 [WithPrefix]。
 // 注册冲突会 panic；参见 [MountWithOptions]。
 func (b *Blueprint) MountAt(router chi.Router, prefix string) error {
-	return Mount(router, prefix, b.routes)
+	return mount(router, prefix, b.routes, MountOptions{}, &b.defaults)
 }
 
 // ExportJSON exports route metadata as JSON.
 // ExportJSON 将路由元数据导出为 JSON。
 func (b *Blueprint) ExportJSON() ([]byte, error) {
-	return ExportJSON(b.routes)
+	return exportJSON(b.routes, &b.defaults)
 }
 
 // ExportMarkdown exports route metadata as Markdown.
 // ExportMarkdown 将路由元数据导出为 Markdown。
 func (b *Blueprint) ExportMarkdown() (string, error) {
-	return ExportMarkdown(b.routes)
+	return exportMarkdown(b.routes, &b.defaults)
 }

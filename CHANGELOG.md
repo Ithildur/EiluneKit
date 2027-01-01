@@ -4,8 +4,11 @@
 
 ### Breaking
 
+- `routes.NewBlueprint()` no longer accepts options. Replace `BlueprintOption` lists with calls on the Blueprint. Use `Tags`, `Auth` and `Use` for `DefaultTags`, `DefaultAuth` and `DefaultMiddleware`. Use `JSONOptions`, `StrictJSON` and `JSONDecoder` for the corresponding `Default…` functions. Replace `DefaultBindingErrorMapper`, `DefaultErrorMapper` and `DefaultErrorSchema` with `MapBindingError`, `MapError` and `ErrorSchema`. Endpoint options are unchanged.
+- Blueprint settings apply to the whole group when copying, mounting or exporting routes, including endpoints registered earlier. `Include` copies the child's current settings. Later edits do not change existing copies or mounted handlers. See [Blueprint configuration](http/routes/README.md#usage).
 - Typed routes reject top-level `json` fields alongside `path`, `query`, `header` or `body` fields at registration. Move the JSON members into a payload struct `T` and declare `Body T` with `body:"json"`. The wire format stays the same. Custom decoders now receive `**T` for these requests. A named payload can change OpenAPI component references, so regenerate clients. JSON-only request models remain valid.
 - Typed request models now reserve the top-level `body` tag. Remove or rename unrelated `body` tags before registering these routes.
+- `Blueprint.Include` takes a `*routes.Blueprint`. For a custom route provider use `parent.Add(provider.RoutesAt(prefix)...)`. To apply include options, add the returned routes to a child Blueprint and include it with an empty prefix.
 
 ### Added
 

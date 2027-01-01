@@ -66,10 +66,10 @@ func (p jsonPolicy) decodeBody(r *http.Request, dst any) *BindingError {
 	return nil
 }
 
-// DefaultJSONOptions replaces the inherited JSON options. Negative limits panic.
-// DefaultJSONOptions 整体替换继承的 JSON 配置。上限为负时 panic。
-func DefaultJSONOptions(opts decoder.JSONOptions) BlueprintOption {
-	return func(c *routeDefaults) { c.setOptions(opts) }
+// JSONOptions replaces inherited JSON options. Negative limits panic.
+// JSONOptions 整体替换继承的 JSON 配置。上限为负时 panic。
+func (b *Blueprint) JSONOptions(opts decoder.JSONOptions) {
+	b.defaults.setOptions(opts)
 }
 
 // JSONOptions replaces all options for a typed JSON endpoint, including zero values.
@@ -82,10 +82,10 @@ func JSONOptions(opts decoder.JSONOptions) RouteOption {
 	}
 }
 
-// DefaultJSONDecoder sets the body decoder for typed routes without one.
-// DefaultJSONDecoder 为未指定解码器的强类型路由设置请求体解码器。
-func DefaultJSONDecoder(fn decoder.JSONDecoder) BlueprintOption {
-	return func(c *routeDefaults) { c.decode = fn }
+// JSONDecoder sets the default body decoder for typed JSON routes.
+// JSONDecoder 为强类型 JSON 路由设置默认请求体解码器。
+func (b *Blueprint) JSONDecoder(fn decoder.JSONDecoder) {
+	b.defaults.decode = fn
 }
 
 // JSONDecoder overrides body decoding for a typed JSON endpoint. A nil decoder inherits the default.
@@ -98,11 +98,10 @@ func JSONDecoder(fn decoder.JSONDecoder) RouteOption {
 	}
 }
 
-// DefaultStrictJSON sets the unknown-field policy for typed routes without one.
-// By default, JSON binding ignores unknown fields.
-// DefaultStrictJSON 为未指定策略的强类型路由设置未知字段处理方式。默认忽略未知字段。
-func DefaultStrictJSON(enabled bool) BlueprintOption {
-	return func(c *routeDefaults) { c.strictJSON = &enabled }
+// StrictJSON controls only the rejection of unknown JSON fields.
+// StrictJSON 只设置是否拒绝未知 JSON 字段。
+func (b *Blueprint) StrictJSON(enabled bool) {
+	b.defaults.strictJSON = &enabled
 }
 
 // StrictJSON overrides the Blueprint policy for one typed JSON route.
