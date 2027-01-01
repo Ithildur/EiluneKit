@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Ithildur/EiluneKit/internal/httproute"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -41,9 +42,11 @@ func NewHandler(routeList []Route, opts HandlerOptions) (http.Handler, error) {
 	if err := MountWithOptions(mux, "", routeList, MountOptions{Unauthorized: opts.Unauthorized}); err != nil {
 		return nil, err
 	}
-	if opts.NotFound != nil {
-		mux.NotFound(opts.NotFound.ServeHTTP)
-	}
+	notFound := cmp.Or(opts.NotFound, http.NotFoundHandler())
+	mux.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		httproute.AllowEarlyResponse(w, r)
+		notFound.ServeHTTP(w, r)
+	})
 
 	methods := make([]string, 0, len(routeList))
 	for _, route := range routeList {
@@ -63,6 +66,13 @@ func NewHandler(routeList []Route, opts HandlerOptions) (http.Handler, error) {
 				w.Header().Add("Allow", method)
 			}
 		}
+		// chi sends unregistered methods here before matching the path.
+		// chi 在匹配路径前就把未注册的方法交给此处。
+		if w.Header().Get("Allow") == "" {
+			mux.NotFoundHandler()(w, r)
+			return
+		}
+		httproute.AllowEarlyResponse(w, r)
 		if opts.MethodNotAllowed != nil {
 			opts.MethodNotAllowed.ServeHTTP(w, r)
 			return

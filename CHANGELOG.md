@@ -2,9 +2,13 @@
 
 ## v0.6.0-beta.5 - Unreleased
 
+### Breaking
+
+- `routes.NewHandler` now calls `NotFound` (404 by default) when an unregistered HTTP method targets a missing path. `MethodNotAllowed` (405 by default) runs only when at least one method matches the path and is listed in `Allow`.
+
 ### Fixed
 
-- On HTTP/1.x keep-alive connections, authentication, rate limiting, CAPTCHA and JSON media type checks can now reject a stalled upload before reading the remaining body. Response writer wrappers must support `EnableFullDuplex` or `Unwrap`.
+- On HTTP/1.x keep-alive connections, routing, authentication, rate limiting, CAPTCHA and JSON media type checks can now reject a stalled upload before reading the remaining body. Response writer wrappers must support `EnableFullDuplex` or `Unwrap`.
 
 ## v0.6.0-beta.4 - 2027-01-01
 

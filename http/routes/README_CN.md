@@ -243,7 +243,7 @@ if field, ok := errors.AsType[*json.SemanticError](e); ok && errors.Is(field, de
 
 绑定失败后，Kit 只复查已收到的字节。其中的重复键或超限错误可能优先于类型不匹配或未知字段。后续上传的错误不会覆盖本次拒绝。字符串和键的解码字节数超过上限时，即使 token 尚未结束也可提前拒绝。使用 `middleware.LimitBody` 限制总字节数。
 
-在 HTTP/1.x 长连接上，上传期间参数或请求体绑定失败时，强类型路由会请求启用全双工，让 `net/http` 在读完剩余请求体前返回 400、413 或 415。响应写入器的包装层需要支持 `EnableFullDuplex` 或通过 `Unwrap` 暴露底层写入器。HTTP/1.1 的单个分块未传完时，`net/http` 仍可能等待读取更多字节。请通过 `http.Server.ReadTimeout` 限制读取慢速上传的时间，包括返回响应后读取剩余正文的时间。
+在 HTTP/1.x 长连接上，Kit 在路由匹配、认证、限流、验证码校验、媒体类型检查或强类型绑定阶段拒绝上传时，会请求启用全双工，让 `net/http` 在读完剩余请求体前发送响应。响应写入器的包装层需要支持 `EnableFullDuplex` 或通过 `Unwrap` 暴露底层写入器。HTTP/1.1 的单个分块未传完时，`net/http` 仍可能等待读取更多字节。请通过 `http.Server.ReadTimeout` 限制读取慢速上传的时间，包括返回响应后读取剩余正文的时间。
 
 `api.JSONDecoder` 和 `routes.JSONDecoder` 接受 `func(*http.Request, any, decoder.JSONOptions) error`。Kit 先检查参数、请求体是否存在和媒体类型。解码器负责按最终配置解码恰好一个 JSON 值。目标参数是请求体指针的地址。遇到 JSON null 时，保持该指针为 nil。纯 JSON 请求类型为 `T` 或 `body` 字段类型为 `T`、`*T` 时，目标类型均为 `**T`。可选请求体缺失时，Kit 不调用解码器。调用 `decoder.DecodeJSONBodyWithOptions(r, dst, opts)` 可复用内置检查。包装错误时需保留请求取消和超限原因。
 

@@ -421,6 +421,7 @@ func TestNewHandlerAllowUsesMatchingRoutes(t *testing.T) {
 		{Method: "PROPFIND", Path: "/items/{id:[0-9]+}", Handler: endpoint},
 		{Method: "POST", Path: "/other", Handler: endpoint},
 	}, routes.HandlerOptions{
+		NotFound: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(410) }),
 		MethodNotAllowed: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if chi.URLParam(r, "id") != "" || chi.RouteContext(r.Context()).RoutePattern() != "" {
 				t.Error("Allow probing changed the request route")
@@ -431,11 +432,20 @@ func TestNewHandlerAllowUsesMatchingRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]string{"/items/42": "GET,PROPFIND", "/items/name": "GET"} {
+	for _, tc := range []struct {
+		method, path string
+		status       int
+		allow        string
+	}{
+		{"PATCH", "/items/42", 405, "GET,PROPFIND"},
+		{"PATCH", "/items/name", 405, "GET"},
+		{"REPORT", "/items/42", 405, "GET,PROPFIND"},
+		{"REPORT", "/missing", 410, ""},
+	} {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("PATCH", path, nil))
-		if w.Code != 405 || strings.Join(w.Header().Values("Allow"), ",") != want {
-			t.Errorf("%s: %d %v", path, w.Code, w.Header())
+		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.status || strings.Join(w.Header().Values("Allow"), ",") != tc.allow {
+			t.Errorf("%s %s: %d %v", tc.method, tc.path, w.Code, w.Header())
 		}
 	}
 }
