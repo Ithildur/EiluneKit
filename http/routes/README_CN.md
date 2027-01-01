@@ -533,7 +533,7 @@ JSON v2 默认将 `[N]byte` 编码为 Base64 字符串。OpenAPI 用 `type: stri
 
 字段是否必填与能否为 null 相互独立。普通 `Name *string` 必填且允许 null。加上 `omitempty` 或 `omitzero` 后字段可选。请求仍允许 null，除非策略禁止。响应中的 `omitempty` 省略 JSON null，`omitzero` 省略 nil 指针。对于带 `omitzero` 的 `**string`，外层指针非 nil 时，内层 nil 仍可编码为 null。显式 `jsonschema:"nullable"` 允许 null。如果 `JSONSchemaProperty(name string) any` 返回非 nil 值，属性的 Schema 由该值的类型决定。嵌入字段使用声明该字段的结构体上的方法。不同请求约束可能生成独立的具名组件。
 
-OpenAPI 按实际可见的 JSON 字段展开嵌入结构体。嵌入指针为 nil 时，其下的字段可以全部省略。对于标有 `json:",embed"` 的具名字段，在外层对象上实现 `JSONSchemaExtend` 来定制展开后的 Schema。
+请求绑定和 OpenAPI 都遵循 Go JSON v2 的字段选择规则。用 `json:",embed"` 展开具名字段。Go 1.27 忽略 `inline`，因此标有 `json:",inline"` 的具名字段仍保留嵌套结构。嵌入指针为 nil 时，其下的字段可以全部省略。要定制展开后的 Schema，在外层对象上实现 `JSONSchemaExtend`。
 
 用 `JSONSchemaAlias() any` 声明编码后的类型，嵌套使用时也生效。别名链必须终止于具体类型。循环别名或返回无类型的 nil 会使生成失败。比如，编码为十进制字符串的数量类型可返回 `""`。自定义编码改变输出字段时，可用别名描述实际的 JSON 对象。
 

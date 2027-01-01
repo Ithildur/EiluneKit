@@ -1,7 +1,6 @@
 package routes
 
 import (
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -204,12 +203,8 @@ func checkJSONModel(root reflect.Type, custom func(reflect.Type) bool) error {
 		case reflect.Pointer, reflect.Array, reflect.Slice:
 			return visit(t.Elem())
 		case reflect.Struct:
-			// Probe field names with JSON v2 only when it won't call a custom decoder.
-			// 仅在不会调用自定义解码器时，用 JSON v2 检查字段名。
-			if !jsonmodel.HasDecoder(t) {
-				if err := json.Unmarshal([]byte("{}"), reflect.New(t).Interface()); err != nil {
-					return err
-				}
+			if err := jsonmodel.CheckFields(t); err != nil {
+				return err
 			}
 			fields, _ := jsonmodel.Fields(t)
 			for _, f := range fields {

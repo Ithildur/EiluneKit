@@ -27,6 +27,11 @@ func (b *builder) model(t reflect.Type) schemaModel {
 	if m, ok := b.models[t]; ok {
 		return m
 	}
+	if !jsonmodel.HasEncoder(t) {
+		if err := jsonmodel.CheckFields(t); err != nil {
+			panic(err)
+		}
+	}
 	fields, embedded := jsonmodel.Fields(t)
 	m := schemaModel{fields: make([]schemaField, 0, len(fields)), projectFields: embedded}
 members:
@@ -39,7 +44,7 @@ members:
 		field := schemaField{Field: f}
 		field.Type = propertyType(f)
 		field.alwaysEncoded = !f.ThroughPointer && alwaysEncoded(f)
-		m.projectFields = m.projectFields || f.Name == "-"
+		m.projectFields = m.projectFields || f.Name == "-" || f.HasUnknownOptions
 		m.fields = append(m.fields, field)
 	}
 	b.models[t] = m
@@ -142,13 +147,22 @@ func (m schemaModel) reflectObject(r jsonschema.Reflector, defs jsonschema.Defin
 			fallback = f.Type
 			continue
 		}
-		field := reflect.StructField{Name: f.GoName, Type: f.Type, Tag: f.Tag}
-		if f.Name == "-" {
-			// The reflector skips "-" even with options. Override only the json tag and use the field name.
-			// 反射库会跳过带选项的 "-"，仅覆盖 json 标签，让反射库使用字段名。
-			opts := strings.TrimPrefix(f.Tag.Get("json"), "-")
-			field.Name = f.Name
-			field.Tag = reflect.StructTag(fmt.Sprintf("json:%q %s", opts, f.Tag))
+		field := reflect.StructField{Name: f.Name, Type: f.Type, Tag: f.StructTag}
+		if f.Name == "-" || f.HasUnknownOptions {
+			// Use only JSON v2 options that affect the schema. The reflector
+			// otherwise flattens "inline" and skips literal "-" keys.
+			// 仅传递影响 Schema 的 JSON v2 选项，避免反射库展开 inline 或跳过字面量 "-"。
+			var opts string
+			if f.OmitEmpty {
+				opts += ",omitempty"
+			}
+			if f.OmitZero {
+				opts += ",omitzero"
+			}
+			if f.Stringify {
+				opts += ",string"
+			}
+			field.Tag = reflect.StructTag(fmt.Sprintf("json:%q %s", opts, f.StructTag))
 		}
 		fields = append(fields, field)
 	}

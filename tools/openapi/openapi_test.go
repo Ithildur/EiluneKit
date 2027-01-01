@@ -216,11 +216,21 @@ func TestGenerateRejectsContractDrift(t *testing.T) {
 		return req, nil
 	}, routes.OperationID("createWidget"), routes.JSONBody(payload, true), routes.JSONResponse(200, "Created", payload))
 
+	invalidTag := valid.Clone()
+	routes.JSONResponse(200, "Widget", routes.SchemaOf[struct {
+		Child updateWidgetRequest `json:",embed,omitzero"`
+	}](""))(&invalidTag)
+
 	tests := []struct {
 		name   string
 		routes []routes.Route
 		want   string
 	}{
+		{
+			name:   "invalid JSON v2 embed options on a manual response",
+			routes: []routes.Route{invalidTag},
+			want:   "field Child",
+		},
 		{
 			name:   "loose request and closed response with one component name",
 			routes: api.Routes(),

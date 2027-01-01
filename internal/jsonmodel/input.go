@@ -88,12 +88,12 @@ func (in *Input) compile(t reflect.Type, seen map[reflect.Type]*Value) *Value {
 				continue
 			}
 			field := member{value: in.compile(f.Type, seen), required: -1}
-			if empty, zero := Omission(f.Tag); !empty && !zero && !f.ThroughPointer {
+			if !f.OmitEmpty && !f.OmitZero && !f.ThroughPointer {
 				field.required = len(m.Required)
 				m.Required = append(m.Required, f.Name)
 			}
 			m.fields[f.Name] = field
-			if strings.Contains(f.Tag.Get("json"), ",case:ignore") {
+			if f.ignoreCase {
 				if m.folded == nil {
 					m.folded = make(map[string]member)
 				}

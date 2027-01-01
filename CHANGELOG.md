@@ -6,6 +6,8 @@
 
 - `routes.NewHandler` now calls `NotFound` (404 by default) when an unregistered HTTP method targets a missing path. `MethodNotAllowed` (405 by default) runs only when at least one method matches the path and is listed in `Allow`.
 - The built-in passkey endpoints now use typed request binding. A top-level JSON `null` still returns HTTP 400. Its error code is now `invalid_json`, replacing `invalid_operation` for `POST /passkey` and `invalid_name` for `PATCH /passkeys/{id}`.
+- Regenerate OpenAPI clients for models that use `inline` or combine `embed` with other options. Field validation and OpenAPI now follow Go 1.27 JSON v2. Use `json:",embed"` to flatten a named field. Go ignores `inline`, so `json:",inline"` keeps the field nested and `json:",inline,embed"` flattens it.
+- `openapi.Generate` now reports invalid JSON v2 field tags on manually declared struct schemas. For example, remove `omitzero` from `json:",embed,omitzero"`.
 
 ### Fixed
 

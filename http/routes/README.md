@@ -533,7 +533,7 @@ A custom schema with its own `$id` keeps its local `$defs` and `$dynamicRef` val
 
 Presence and nullability are independent. A plain `Name *string` is required and nullable. With `omitempty` or `omitzero` the field is optional. The request still allows null unless prohibited by policy. On output, `omitempty` omits JSON null and `omitzero` omits a nil pointer. With `**string,omitzero` a non-nil outer pointer can still encode a nil inner pointer as null. An explicit `jsonschema:"nullable"` allows null. If `JSONSchemaProperty(name string) any` returns a non-nil value, its type determines the property schema. For embedded fields, this method belongs to the struct that declares the field. Distinct input constraints can produce separate named components.
 
-OpenAPI flattens embedded structs using the visible JSON fields. A nil embedded pointer can omit the entire group. For a named field tagged `json:",embed"`, put `JSONSchemaExtend` on the containing object to customize the flattened schema.
+Binding and OpenAPI follow Go's JSON v2 field selection. Use `json:",embed"` to flatten a named field. Go 1.27 ignores `inline`, so a named field tagged `json:",inline"` stays nested. A nil embedded pointer can omit the entire group. To customize the flattened schema, implement `JSONSchemaExtend` on the containing object.
 
 Use `JSONSchemaAlias() any` to describe the encoded type, including when nested. Alias chains must terminate. Cycles and untyped nil aliases cause generation to fail. For example, a quantity encoded as a decimal string can return `""`. If custom encoding changes which fields appear, describe the resulting object with an alias.
 

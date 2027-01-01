@@ -50,7 +50,7 @@ func wireType(t reflect.Type) (reflect.Type, bool) {
 // JSONSchemaExtend may have added other constraints to the same node.
 // 原地转换生成器创建的 nullable 联合类型，返回其中的值 schema。
 // JSONSchemaExtend 可能在同一节点上添加了其他约束。
-func normalizeNullable(s *jsonschema.Schema, tag reflect.StructTag) *jsonschema.Schema {
+func normalizeNullable(s *jsonschema.Schema, tag jsonmodel.Tag) *jsonschema.Schema {
 	if len(s.OneOf) != 2 || s.OneOf[1].Type != "null" ||
 		!slices.Contains(strings.Split(tag.Get("jsonschema"), ","), "nullable") {
 		return nil
@@ -65,8 +65,7 @@ func normalizeNullable(s *jsonschema.Schema, tag reflect.StructTag) *jsonschema.
 // JSON v2 never omits a plain number or boolean with omitempty alone.
 // JSON v2 仅使用 omitempty 时不会省略普通数值或布尔值。
 func alwaysEncoded(f jsonmodel.Field) bool {
-	empty, zero := jsonmodel.Omission(f.Tag)
-	if !empty || zero {
+	if !f.OmitEmpty || f.OmitZero {
 		return false
 	}
 	k := f.Type.Kind()
@@ -81,15 +80,14 @@ type valueShape struct {
 	nullable, excludeNull bool
 }
 
-func (p schemaPolicy) shape(t reflect.Type, tag reflect.StructTag) valueShape {
-	empty, zero := jsonmodel.Omission(tag)
-	if !p.input && zero && t.Kind() == reflect.Pointer {
+func (p schemaPolicy) shape(t reflect.Type, tag jsonmodel.Tag) valueShape {
+	if !p.input && tag.OmitZero && t.Kind() == reflect.Pointer {
 		// Only the outer pointer is tested for zero.
 		// 只有最外层指针参与零值检查。
 		t = t.Elem()
 	}
 	wire, pointer := wireType(t)
-	omitNull := !p.input && empty
+	omitNull := !p.input && tag.OmitEmpty
 	return valueShape{wire: wire, nullable: pointer && !omitNull && !p.rejectNull, excludeNull: omitNull && untypedJSON(wire)}
 }
 
@@ -153,8 +151,8 @@ func (b *builder) applyJSONFields(t reflect.Type, root *jsonschema.Schema, p sch
 		return s
 	}
 	seen := make(map[*jsonschema.Schema]bool)
-	var visit func(reflect.Type, *jsonschema.Schema, reflect.StructTag) *jsonschema.Schema
-	visit = func(t reflect.Type, ref *jsonschema.Schema, tag reflect.StructTag) *jsonschema.Schema {
+	var visit func(reflect.Type, *jsonschema.Schema, jsonmodel.Tag) *jsonschema.Schema
+	visit = func(t reflect.Type, ref *jsonschema.Schema, tag jsonmodel.Tag) *jsonschema.Schema {
 		if ref == nil || ref == jsonschema.FalseSchema {
 			return ref
 		}
@@ -191,7 +189,7 @@ func (b *builder) applyJSONFields(t reflect.Type, root *jsonschema.Schema, p sch
 		}
 		switch t.Kind() {
 		case reflect.Array, reflect.Slice:
-			s.Items = visit(t.Elem(), s.Items, "")
+			s.Items = visit(t.Elem(), s.Items, jsonmodel.Tag{})
 		case reflect.Map:
 			// invopop/jsonschema#203: the default signed-key pattern excludes negative keys.
 			// invopop/jsonschema#203：有符号整数键的默认正则遗漏了负数。
@@ -199,9 +197,9 @@ func (b *builder) applyJSONFields(t reflect.Type, root *jsonschema.Schema, p sch
 				s.AdditionalProperties == jsonschema.FalseSchema && reflect.Zero(t.Key()).CanInt() {
 				s.PatternProperties = map[string]*jsonschema.Schema{`^-?[0-9]+$`: item}
 			}
-			s.AdditionalProperties = visit(t.Elem(), s.AdditionalProperties, "")
+			s.AdditionalProperties = visit(t.Elem(), s.AdditionalProperties, jsonmodel.Tag{})
 			for pattern, item := range s.PatternProperties {
-				s.PatternProperties[pattern] = visit(t.Elem(), item, "")
+				s.PatternProperties[pattern] = visit(t.Elem(), item, jsonmodel.Tag{})
 			}
 		case reflect.Struct:
 			if s.Properties == nil {
@@ -209,7 +207,7 @@ func (b *builder) applyJSONFields(t reflect.Type, root *jsonschema.Schema, p sch
 			}
 			for _, f := range b.models[t].fields {
 				if f.Name == "" {
-					s.AdditionalProperties = visit(f.Type, s.AdditionalProperties, "")
+					s.AdditionalProperties = visit(f.Type, s.AdditionalProperties, jsonmodel.Tag{})
 					continue
 				}
 				if field, ok := s.Properties.Get(f.Name); ok {
@@ -227,5 +225,5 @@ func (b *builder) applyJSONFields(t reflect.Type, root *jsonschema.Schema, p sch
 		}
 		return ref
 	}
-	visit(t, root, "")
+	visit(t, root, jsonmodel.Tag{})
 }

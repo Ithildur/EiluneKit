@@ -31,19 +31,70 @@ func HasDecoder(t reflect.Type) bool {
 	return false
 }
 
+// CheckFields lets JSON v2 validate a struct's tags without calling a custom decoder.
+// CheckFields 使用 JSON v2 检查结构体标签，跳过自定义解码器。
+func CheckFields(t reflect.Type) error {
+	if HasDecoder(t) {
+		return nil
+	}
+	return json.Unmarshal([]byte("{}"), reflect.New(t).Interface())
+}
+
 // Field identifies a member of a JSON object.
 // Field 表示 JSON 对象的成员。
 type Field struct {
-	Name           string
-	GoName         string
-	Type           reflect.Type
-	Owner          reflect.Type
-	Tag            reflect.StructTag
+	Name   string
+	GoName string
+	Type   reflect.Type
+	Owner  reflect.Type
+	Tag
 	Parent         *Field
 	ThroughPointer bool
 
-	depth  int
 	tagged bool
+	depth  int
+}
+
+// Tag keeps the original field tags and the JSON v2 options used by Kit.
+// Tag 保留原始字段标签和 Kit 使用的 JSON v2 选项。
+type Tag struct {
+	reflect.StructTag
+	OmitEmpty         bool
+	OmitZero          bool
+	Stringify         bool
+	HasUnknownOptions bool
+	embed             bool
+	ignoreCase        bool
+}
+
+func parseField(f reflect.StructField) (Field, bool) {
+	raw := f.Tag.Get("json")
+	if raw == "-" || !f.IsExported() && !f.Anonymous {
+		return Field{}, false
+	}
+	name, options, _ := strings.Cut(raw, ",")
+	field := Field{
+		Name: cmp.Or(name, f.Name), GoName: f.Name, Type: f.Type, StructTag: f.Tag,
+		tagged: name != "", embed: f.Anonymous && name == "",
+	}
+	for option := range strings.SplitSeq(options, ",") {
+		switch option {
+		case "embed":
+			field.embed = true
+		case "omitempty":
+			field.OmitEmpty = true
+		case "omitzero":
+			field.OmitZero = true
+		case "case:ignore":
+			field.ignoreCase = true
+		case "string":
+			field.Stringify = true
+		case "", "case:strict":
+		default:
+			field.HasUnknownOptions = true
+		}
+	}
+	return field, true
 }
 
 // FallbackType is the value type of an embedded map or raw JSON fallback.
@@ -57,21 +108,6 @@ func (f Field) FallbackType() reflect.Type {
 		return t.Elem()
 	}
 	return reflect.TypeFor[any]()
-}
-
-// Omission returns the omitempty and omitzero flags of a JSON field.
-// Omission 返回 JSON 字段的 omitempty 和 omitzero 标记。
-func Omission(tag reflect.StructTag) (empty, zero bool) {
-	_, flags, _ := strings.Cut(tag.Get("json"), ",")
-	for flag := range strings.SplitSeq(flags, ",") {
-		switch flag {
-		case "omitempty":
-			empty = true
-		case "omitzero":
-			zero = true
-		}
-	}
-	return empty, zero
 }
 
 // Fields returns the visible JSON members and reports whether any fields
@@ -92,16 +128,13 @@ func Fields(t reflect.Type) ([]Field, bool) {
 		}
 		throughPointer := parent != nil && (parent.ThroughPointer || parent.Type.Kind() == reflect.Pointer)
 		for f := range t.Fields() {
-			tag := f.Tag.Get("json")
-			if tag == "-" || (!f.IsExported() && !f.Anonymous) {
+			field, ok := parseField(f)
+			if !ok {
 				continue
 			}
-			name, _, _ := strings.Cut(tag, ",")
-			field := Field{
-				Name: cmp.Or(name, f.Name), GoName: f.Name, Type: f.Type, Owner: t, Tag: f.Tag,
-				depth: depth, tagged: name != "", Parent: parent, ThroughPointer: throughPointer,
-			}
-			if (f.Anonymous && name == "") || tag == ",embed" {
+			field.Owner, field.Parent = t, parent
+			field.depth, field.ThroughPointer = depth, throughPointer
+			if field.embed {
 				embedded = true
 				child := f.Type
 				if child.Kind() == reflect.Pointer {

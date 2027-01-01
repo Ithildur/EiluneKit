@@ -86,6 +86,11 @@ func TestJSONFields(t *testing.T) {
 		Extra *struct {
 			Code int `json:"code"`
 		} `json:",embed"`
+		Details []struct {
+			Fields struct {
+				Value int `json:"value"`
+			} `json:",inline,embed"`
+		} `json:"details,inline,omitzero"`
 	}
 	opts := JSONOptions{ValidateFields: true}
 	for _, tc := range []struct {
@@ -99,6 +104,8 @@ func TestJSONFields(t *testing.T) {
 		{`{"count":0}`, ErrMissingField, "/note"},
 		{`{"count":null,"note":null}`, ErrNull, "/count"},
 		{`{"count":0,"note":null,"code":null}`, ErrNull, "/code"},
+		{`{"details":[{"value":0},{}]}`, ErrMissingField, "/details/1/value"},
+		{`{"details":[{"value":null}]}`, ErrNull, "/details/0/value"},
 		{`{"count":0,"note":"","rows":null}`, ErrNull, "/rows"},
 		{`{"count":0,"note":"","rows":[null]}`, ErrNull, "/rows/0"},
 		{`{"rows":[{"is_enabled":false,"cost/~":0},{"is_enabled":true}]}`, ErrMissingField, "/rows/1/cost~1~0"},

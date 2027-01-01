@@ -436,11 +436,23 @@ func TestJSONSchemaFieldSelection(t *testing.T) {
 			Fields leaf `json:",embed"`
 		} `body:"json"`
 	}
+	type tagged struct {
+		Fields struct {
+			Count int `json:"count"`
+		} `json:",embed,inline"`
+		Data struct {
+			ID    int    `json:"id,inline,string"`
+			Label string `json:"label,omitempty,inline"`
+		} `json:",inline"`
+		Extra map[string]int `json:",inline,embed"`
+	}
 	api := routes.NewBlueprint()
 	api.StrictJSON(true)
 	api.Post("/record", "", func(_ context.Context, v record) (record, error) { return v, nil }, routes.OperationID("record"))
 	api.Post("/raw", "", func(_ context.Context, v envelope) (envelope, error) { return v, nil }, routes.OperationID("raw"))
 	api.Post("/mixed", "", func(_ context.Context, v mixed) (leaf, error) { return v.Body.Fields, nil }, routes.OperationID("mixed"))
+	api.Post("/tags", "", func(_ context.Context, v tagged) (tagged, error) { return v, nil }, routes.OperationID("tags"),
+		routes.JSONOptions(decoder.JSONOptions{ValidateFields: true, DisallowUnknownFields: true}))
 	list := api.Routes()
 	h := mustHandler(t, list)
 	doc := generateTypedOpenAPI(t, list)
@@ -451,6 +463,7 @@ func TestJSONSchemaFieldSelection(t *testing.T) {
 		{"/raw", `{"payload":{"n":1}}`},
 		{"/mixed", `{"hidden":"inside"}`},
 		{"/mixed", `{"hidden":"inside","-":"kept"}`},
+		{"/tags", `{"count":0,"Data":{"id":"1"},"other":2}`},
 	} {
 		w := postJSON(h, tc.path, tc.body)
 		if w.Code != 200 {
