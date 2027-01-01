@@ -20,7 +20,9 @@ type AccessTokenValidator interface {
 type TokenManager interface {
 	AccessTokenValidator
 	IssueSessionTokens(ctx context.Context, userID string, opts IssueOptions) (access string, accessExp time.Time, refresh string, refreshExp time.Time, err error)
-	RotateRefreshTokens(ctx context.Context, oldRefresh string) (RefreshResult, bool, error)
+	// Service passes nil for allow. A nil callback skips only the additional subject check.
+	// Service 传入的 allow 为 nil，此时仅跳过额外的主体检查。
+	RotateRefreshTokensIf(ctx context.Context, oldRefresh string, allow func(subject string) (bool, error)) (RefreshResult, bool, error)
 	RevokeRefresh(ctx context.Context, refresh string) error
 	RevokeSession(ctx context.Context, userID, sessionID string) (bool, error)
 	RevokeAllSessions(ctx context.Context, userID string) error

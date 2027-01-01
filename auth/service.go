@@ -116,7 +116,7 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (RefreshResult, b
 		return RefreshResult{}, false, err
 	}
 
-	result, ok, err := s.auth.RotateRefreshTokens(ctx, refresh)
+	result, ok, err := s.auth.RotateRefreshTokensIf(ctx, refresh, nil)
 	if err != nil || !ok {
 		return RefreshResult{}, ok, err
 	}

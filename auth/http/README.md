@@ -237,6 +237,7 @@ By default, cookie `Secure` and `SameSite` are derived from the request: TLS alw
 ## Contracts
 
 - `NewHandler` requires both a `TokenManager` and `Options.LoginAuthenticator`.
+- Cookie sessions call `RotateRefreshTokensIf(ctx, refresh, nil)`. Custom managers must validate the token and atomically rotate the active session even when there is no additional subject check.
 - `NewHandler` takes one `Options` struct; fields other than `LoginAuthenticator` fall back to defaults when left zero-valued.
 - `auth.NewStaticPassword` requires a non-empty user ID without surrounding whitespace and a non-empty password. Custom login authenticators must return IDs with the same constraints.
 - `auth.VerifyCredential` performs exact byte comparison and is suitable for pre-hashed or application-derived credentials.

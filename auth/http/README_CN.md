@@ -237,6 +237,7 @@ authHandler, err := authhttp.NewHandler(manager, authhttp.Options{
 ## 契约
 
 - `NewHandler` 需要 `TokenManager` 和 `Options.LoginAuthenticator`
+- Cookie 会话调用 `RotateRefreshTokensIf(ctx, refresh, nil)`。即使没有额外的主体检查，自定义管理器也必须校验令牌并原子轮换活跃会话。
 - `NewHandler` 接收一个 `Options` 结构体；除 `LoginAuthenticator` 外，其他字段为零值时都会回退到默认配置
 - `auth.NewStaticPassword` 需要非空且不含首尾空白的 user ID，以及非空 password。自定义登录校验器返回的 ID 也必须满足相同约束。
 - `auth.VerifyCredential` 使用精确字节比较，适合比较预先 hash 后或应用自行派生的凭据

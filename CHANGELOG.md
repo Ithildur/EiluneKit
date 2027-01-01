@@ -9,6 +9,7 @@
 - Typed routes reject top-level `json` fields alongside `path`, `query`, `header` or `body` fields at registration. Move the JSON members into a payload struct `T` and declare `Body T` with `body:"json"`. The wire format stays the same. Custom decoders now receive `**T` for these requests. A named payload can change OpenAPI component references, so regenerate clients. JSON-only request models remain valid.
 - Typed request models now reserve the top-level `body` tag. Remove or rename unrelated `body` tags before registering these routes.
 - `Blueprint.Include` takes a `*routes.Blueprint`. For a custom route provider use `parent.Add(provider.RoutesAt(prefix)...)`. To apply include options, add the returned routes to a child Blueprint and include it with an empty prefix.
+- `jwt.Manager` and `auth.TokenManager` now use `RotateRefreshTokensIf(ctx, token, nil)` in place of `RotateRefreshTokens(ctx, token)`. Custom managers must validate the token and rotate atomically. A nil callback skips only the additional subject check. RBAC still supplies a callback.
 
 ### Added
 

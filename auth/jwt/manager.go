@@ -233,14 +233,6 @@ func (m *Manager) ValidateRefreshToken(ctx context.Context, tokenStr string) (Cl
 	return claims, ok, err
 }
 
-// RotateRefreshTokens rotates a refresh token.
-// ok reports whether the old refresh token was accepted.
-// RotateRefreshTokens 轮换 refresh token。
-// ok 表示旧 refresh token 是否通过校验。
-func (m *Manager) RotateRefreshTokens(ctx context.Context, oldRefresh string) (RefreshResult, bool, error) {
-	return m.RotateRefreshTokensIf(ctx, oldRefresh, nil)
-}
-
 // RotateRefreshTokensIf calls allow once with the validated subject before rotation.
 // A nil allow skips the check. Rejection or error leaves the token unconsumed.
 // RotateRefreshTokensIf 在校验通过后、轮换前用令牌主体调用一次 allow。

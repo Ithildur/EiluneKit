@@ -51,7 +51,7 @@ func (m *serviceTokenManager) IssueSessionTokens(ctx context.Context, userID str
 	return "", time.Time{}, "", time.Time{}, nil
 }
 
-func (m *serviceTokenManager) RotateRefreshTokens(ctx context.Context, oldRefresh string) (authcore.RefreshResult, bool, error) {
+func (m *serviceTokenManager) RotateRefreshTokensIf(context.Context, string, func(string) (bool, error)) (authcore.RefreshResult, bool, error) {
 	return authcore.RefreshResult{}, false, nil
 }
 

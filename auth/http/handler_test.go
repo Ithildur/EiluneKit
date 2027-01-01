@@ -69,7 +69,7 @@ func (s *stubManager) IssueSessionTokens(ctx context.Context, userID string, opt
 	return s.issueAccess, s.issueAccessExp, s.issueRefresh, s.issueRefreshExp, s.issueErr
 }
 
-func (s *stubManager) RotateRefreshTokens(ctx context.Context, oldRefresh string) (authcore.RefreshResult, bool, error) {
+func (s *stubManager) RotateRefreshTokensIf(context.Context, string, func(string) (bool, error)) (authcore.RefreshResult, bool, error) {
 	return s.rotateResult, s.rotateOK, s.rotateErr
 }
 

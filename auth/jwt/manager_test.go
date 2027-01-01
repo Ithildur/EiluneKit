@@ -39,7 +39,7 @@ func TestRefreshExpiresDuringSubjectCheck(t *testing.T) {
 	})
 }
 
-func TestRotateRefreshTokensMemoryStoreSingleSuccess(t *testing.T) {
+func TestConcurrentRefreshRotationMemoryStore(t *testing.T) {
 	mgr, err := authjwt.New("0123456789abcdef0123456789abcdef", authstore.NewMemoryStore())
 	if err != nil {
 		t.Fatalf("new manager: %v", err)
@@ -63,7 +63,7 @@ func TestRotateRefreshTokensMemoryStoreSingleSuccess(t *testing.T) {
 	for range workers {
 		wg.Go(func() {
 			<-start
-			rotated, ok, err := mgr.RotateRefreshTokens(context.Background(), oldRefresh)
+			rotated, ok, err := mgr.RotateRefreshTokensIf(t.Context(), oldRefresh, nil)
 			results <- result{refresh: rotated.Refresh, ok: ok, err: err}
 		})
 	}
@@ -133,7 +133,7 @@ func TestSessionOnlySessionStateSurvivesRotation(t *testing.T) {
 		t.Fatal("expected initial session state to keep session_only")
 	}
 
-	result, ok, err := mgr.RotateRefreshTokens(context.Background(), refresh)
+	result, ok, err := mgr.RotateRefreshTokensIf(t.Context(), refresh, nil)
 	if err != nil {
 		t.Fatalf("rotate refresh tokens: %v", err)
 	}
@@ -426,7 +426,7 @@ func TestManagerRejectsUserIDAliases(t *testing.T) {
 		if _, ok, err := mgr.ValidateRefreshToken(t.Context(), alias); err != nil || ok {
 			t.Fatalf("refresh validation accepted alias: ok=%v err=%v", ok, err)
 		}
-		if _, ok, err := mgr.RotateRefreshTokens(t.Context(), alias); err != nil || ok {
+		if _, ok, err := mgr.RotateRefreshTokensIf(t.Context(), alias, nil); err != nil || ok {
 			t.Fatalf("rotation accepted alias: ok=%v err=%v", ok, err)
 		}
 		if err := mgr.RevokeAccess(t.Context(), alias); !errors.Is(err, authjwt.ErrUnauthorized) {
