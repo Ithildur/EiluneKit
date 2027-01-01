@@ -1,19 +1,48 @@
 # Changelog
 
-## v0.6.0 - Unreleased
+## v0.6.0-beta.4 - 2027-01-01
+
+Typed routes can now [bind a whole JSON value](http/routes/README.md#binding-the-whole-json-body) and distinguish a missing body from `{}`. This beta also changes [Blueprint configuration](http/routes/README.md#usage) and the [refresh token rotation contract](auth/http/README.md#contracts).
+
+If you are upgrading from v0.5.x, review the [beta.1 migration notes](#v060-beta1---2026-12-23), [beta.2 changes](#v060-beta2---2026-12-29) and [beta.3 changes](#v060-beta3---2026-12-31) as well.
 
 ### Breaking
 
-- `routes.NewBlueprint()` no longer accepts options. Replace `BlueprintOption` lists with calls on the Blueprint. Use `Tags`, `Auth` and `Use` for `DefaultTags`, `DefaultAuth` and `DefaultMiddleware`. Use `JSONOptions`, `StrictJSON` and `JSONDecoder` for the corresponding `Default…` functions. Replace `DefaultBindingErrorMapper`, `DefaultErrorMapper` and `DefaultErrorSchema` with `MapBindingError`, `MapError` and `ErrorSchema`. Endpoint options are unchanged.
-- Blueprint settings apply to the whole group when copying, mounting or exporting routes, including endpoints registered earlier. `Include` copies the child's current settings. Later edits do not change existing copies or mounted handlers. See [Blueprint configuration](http/routes/README.md#usage).
-- Typed routes reject top-level `json` fields alongside `path`, `query`, `header` or `body` fields at registration. Move the JSON members into a payload struct `T` and declare `Body T` with `body:"json"`. The wire format stays the same. Custom decoders now receive `**T` for these requests. A named payload can change OpenAPI component references, so regenerate clients. JSON-only request models remain valid.
-- Typed request models now reserve the top-level `body` tag. Remove or rename unrelated `body` tags before registering these routes.
-- `Blueprint.Include` takes a `*routes.Blueprint`. For a custom route provider use `parent.Add(provider.RoutesAt(prefix)...)`. To apply include options, add the returned routes to a child Blueprint and include it with an empty prefix.
-- `jwt.Manager` and `auth.TokenManager` now use `RotateRefreshTokensIf(ctx, token, nil)` in place of `RotateRefreshTokens(ctx, token)`. Custom managers must validate the token and rotate atomically. A nil callback skips only the additional subject check. RBAC still supplies a callback.
+#### Typed request models
+
+- Registration now panics if a request mixes top-level JSON members with `path`, `query`, `header` or `body` fields. Move the JSON members into a payload type `T` and tag a `Body T` field with `body:"json"`. For example, handlers read `req.Body.Name` while clients keep sending `{"name":"kit"}`. JSON-only request structs still work unchanged.
+- The top-level `body` tag is reserved. Remove or rename unrelated uses before registering typed routes.
+- Custom JSON decoders now receive `**T` for mixed requests. Update destination type assertions and regenerate OpenAPI clients if naming the payload changes component references.
+
+#### Blueprint configuration
+
+`routes.NewBlueprint()` no longer takes options. Replace `routes.BlueprintOption` lists with method calls on the group. For example, create `api := routes.NewBlueprint()` and call `api.Tags("api")`. Endpoint options such as `routes.Tags("users")` are unchanged.
+
+| Removed constructor option | Blueprint method |
+|---|---|
+| `routes.DefaultTags` | `api.Tags` |
+| `routes.DefaultMiddleware` | `api.Use` |
+| `routes.DefaultAuth` | `api.Auth` |
+| `routes.DefaultJSONOptions` | `api.JSONOptions` |
+| `routes.DefaultStrictJSON` | `api.StrictJSON` |
+| `routes.DefaultJSONDecoder` | `api.JSONDecoder` |
+| `routes.DefaultBindingErrorMapper` | `api.MapBindingError` |
+| `routes.DefaultErrorMapper` | `api.MapError` |
+| `routes.DefaultErrorSchema` | `api.ErrorSchema` |
+
+- When you copy, mount or export routes, group settings apply to all endpoints, including those registered earlier. Existing copies and mounted handlers keep their settings. `api.Auth` fills in missing authentication requirements, while `routes.IncludeAuth` overrides explicit requirements for that inclusion.
+- `parent.Include(prefix, child)` now takes a `*routes.Blueprint` and copies the child's current routes and settings. For a custom provider, use `parent.Add(provider.RoutesAt(prefix)...)`. To apply include options, add those routes to a child Blueprint and include it with an empty prefix.
+
+#### Refresh token managers
+
+- On `jwt.Manager`, replace `RotateRefreshTokens(ctx, token)` with `RotateRefreshTokensIf(ctx, token, nil)`. If you implement `auth.TokenManager`, rename the method and add a third parameter, `allow func(subject string) (bool, error)`.
+- Cookie sessions pass nil to skip only the additional subject check. Managers must still validate the token and rotate the active session atomically. RBAC continues to supply a callback.
 
 ### Added
 
-- Bind a whole JSON value alongside path, query and header parameters with `body:"json"`. Use `body:"json,optional"` on a pointer to distinguish an absent body from a supplied value. OpenAPI infers the payload type and whether the body is required. See [whole JSON bodies](http/routes/README.md#binding-the-whole-json-body).
+- Use `body:"json"` to require a complete JSON value, including a top-level array or a raw `jsontext.Value`. To require exactly `{}`, tag a `struct{}` field with `body:"json"` and enable `routes.StrictJSON(true)`. A request model of `struct{}` alone skips body binding.
+- Use `body:"json,optional"` on a `*T` field. An absent body leaves the field nil and skips the decoder. A present body requires `Content-Type: application/json`. Both required and optional bodies reject top-level `null`.
+- OpenAPI infers the payload schema and `requestBody.required` from the body field. An optional body can be omitted without allowing a top-level JSON `null`.
 
 ## v0.6.0-beta.3 - 2026-12-31
 
