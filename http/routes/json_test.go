@@ -41,13 +41,22 @@ func TestEarlyJSONRejectionOnKeepAlive(t *testing.T) {
 	api.Post("/", "", func(_ context.Context, in input) (int, error) { return in.N, nil })
 	api.Post("/fields", "", func(_ context.Context, in input) (int, error) { return in.N, nil },
 		routes.JSONOptions(decoder.JSONOptions{ValidateFields: true}))
-	api.Post("/items/{id}", "", func(_ context.Context, in struct {
-		ID int `path:"id"`
-		N  int `json:"n"`
+	api.Post("/optional", "", func(_ context.Context, in struct {
+		Body *input `body:"json,optional"`
 	}) (int, error) {
-		return in.N, nil
+		if in.Body == nil {
+			return -1, nil
+		}
+		return in.Body.N, nil
 	})
-	handler := middleware.LimitBody(512)(mustHandler(t, api.Routes()))
+	api.Post("/items/{id}", "", func(_ context.Context, in struct {
+		ID   int   `path:"id"`
+		Body input `body:"json"`
+	}) (int, error) {
+		return in.Body.N, nil
+	})
+	const bodyLimit = 8 << 10
+	handler := middleware.LimitBody(bodyLimit)(mustHandler(t, api.Routes()))
 	srv := httptest.NewServer(middleware.Recover(middleware.RecoverOptions{})(handler))
 	defer srv.Close()
 	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 3*time.Second)
@@ -80,6 +89,21 @@ func TestEarlyJSONRejectionOnKeepAlive(t *testing.T) {
 	rest := "}" + strings.Repeat(" ", 30000-len(prefix)-1)
 	exchange(rest+head+"7\r\n\r\n"+`{"n":1}`, 200, "1")
 
+	const chunks = "POST /optional HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
+	const stream = chunks + "Content-Type: application/json\r\n\r\n"
+	exchange(chunks+"\r\n0\r\n\r\n", 200, "-1")
+	exchange(stream+"0\r\n\r\n", 200, "-1")
+	exchange(stream+"9\r\n"+prefix+"\r\n", 400, `{"code":"invalid_json","message":"invalid json"}`)
+	exchange("0\r\n\r\n"+stream+"1\r\n{\r\n6\r\n"+`"n":3}`+"\r\n0\r\n\r\n", 200, "3")
+	// Stop a 4097-byte chunk at byte 4096, with and without a separate first chunk.
+	// 在 4097 字节的分块传到第 4096 字节时暂停，覆盖有无独立首块两种情况。
+	for _, first := range []string{"", "1\r\n \r\n"} {
+		exchange(stream+first+"1001\r\n"+strings.Repeat(" ", 4095)+"!", 400, `{"code":"invalid_json","message":"invalid json"}`)
+		exchange(" \r\n0\r\n\r\n"+head+"7\r\n\r\n"+`{"n":4}`, 200, "4")
+	}
+	exchange(chunks+"Content-Type: text/plain\r\n\r\n", 415, `{"code":"unsupported_media_type","message":"content-type must be application/json"}`)
+	exchange("0\r\n\r\n"+head+"7\r\n\r\n"+`{"n":4}`, 200, "4")
+
 	fields := strings.Replace(head, "POST / ", "POST /fields ", 1)
 	for _, partial := range []string{`{}`, `{"rows":[{}`, `{"rows":[{"enabled":null`} {
 		exchange(fields+"30000\r\n\r\n"+partial, 400, `{"code":"invalid_json","message":"invalid json"}`)
@@ -92,18 +116,92 @@ func TestEarlyJSONRejectionOnKeepAlive(t *testing.T) {
 
 	const text = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 30000\r\n\r\n"
 	exchange(text+"!", 415, `{"code":"unsupported_media_type","message":"content-type must be application/json"}`)
-	exchange(strings.Repeat(" ", 29999)+head+"30000\r\n\r\n{"+strings.Repeat(" ", 512),
+	exchange(strings.Repeat(" ", 29999)+head+"30000\r\n\r\n{"+strings.Repeat(" ", bodyLimit),
 		413, `{"code":"body_too_large","message":"request body too large"}`)
 }
 
+func TestJSONBodyBinding(t *testing.T) {
+	type options struct {
+		Count int `json:"count,omitzero"`
+	}
+	type request struct {
+		ID   int      `path:"id"`
+		Body *options `body:"json,optional"`
+	}
+	api := routes.NewBlueprint(routes.DefaultJSONOptions(decoder.JSONOptions{
+		DisallowUnknownFields: true, ValidateFields: true, MaxCollection: 2,
+	}))
+	api.Post("/options/{id}", "", func(_ context.Context, req request) (int, error) {
+		if req.Body == nil {
+			return -1, nil
+		}
+		return req.ID + req.Body.Count, nil
+	}, routes.OperationID("options"))
+	api.Post("/empty", "", func(context.Context, struct {
+		Body struct{} `body:"json"`
+	}) (int, error) {
+		return 1, nil
+	}, routes.OperationID("empty"))
+	api.Post("/raw", "", func(_ context.Context, req struct {
+		Body jsontext.Value `body:"json"`
+	}) (jsontext.Value, error) {
+		return req.Body, nil
+	}, routes.OperationID("raw"))
+	list := api.Routes()
+	h := mustHandler(t, list)
+	doc := generateTypedOpenAPI(t, list)
+	for _, tc := range []struct {
+		path, body string
+		status     int
+		want       string
+	}{
+		{"/options/{id}", "", 200, "-1"},
+		{"/options/{id}", "{}", 200, "7"},
+		{"/options/{id}", `{"count":2}`, 200, "9"},
+		{"/options/{id}", `{"id":1}`, 400, ""},
+		{"/options/{id}", `{"count":null}`, 400, ""},
+		{"/options/{id}", "null", 400, ""},
+		{"/options/{id}", "  ", 400, ""},
+		{"/empty", "", 400, ""},
+		{"/empty", "{}", 200, "1"},
+		{"/empty", `{"extra":1}`, 400, ""},
+		{"/raw", "null", 400, ""},
+		{"/raw", `[null,1]`, 200, `[null,1]`},
+		{"/raw", `[1,2,3]`, 400, ""},
+	} {
+		w := postJSON(h, strings.Replace(tc.path, "{id}", "7", 1), tc.body)
+		if w.Code != tc.status || tc.want != "" && w.Body.String() != tc.want {
+			t.Fatalf("%s %q: HTTP %d %s", tc.path, tc.body, w.Code, w.Body)
+		}
+		body := doc.Paths.Value(tc.path).Post.RequestBody.Value
+		if body.Required != (tc.path != "/options/{id}") {
+			t.Errorf("%s: required = %t", tc.path, body.Required)
+		}
+		if strings.TrimSpace(tc.body) == "" {
+			continue
+		}
+		var data any
+		if err := json.Unmarshal([]byte(tc.body), &data); err != nil {
+			t.Fatal(err)
+		}
+		err := body.Content["application/json"].Schema.Value.VisitJSON(data, openapi3.EnableJSONSchema2020())
+		if (err == nil) != (tc.status == 200) {
+			t.Errorf("%s %s: schema disagrees with HTTP %d: %v", tc.path, tc.body, tc.status, err)
+		}
+	}
+}
+
 func TestTypedJSONFields(t *testing.T) {
-	type input struct {
-		ID    int     `path:"id"`
+	type payload struct {
 		Name  *string `json:"name"`
 		Count int     `json:"count,omitzero"`
 		Rows  []struct {
 			Enabled bool `json:"enabled"`
 		} `json:"rows"`
+	}
+	type input struct {
+		ID   int     `path:"id"`
+		Body payload `body:"json"`
 	}
 	handle := func(_ context.Context, req input) (int, error) { return req.ID, nil }
 	child := routes.NewBlueprint()
@@ -309,13 +407,15 @@ func TestJSONSchemaFieldSelection(t *testing.T) {
 		Payload rawAlias `json:"payload,omitempty"`
 	}
 	type mixed struct {
-		Page int  `query:"page"`
-		Body leaf `json:",embed"`
+		Page int `query:"page"`
+		Body struct {
+			Fields leaf `json:",embed"`
+		} `body:"json"`
 	}
 	api := routes.NewBlueprint(routes.DefaultStrictJSON(true))
 	api.Post("/record", "", func(_ context.Context, v record) (record, error) { return v, nil }, routes.OperationID("record"))
 	api.Post("/raw", "", func(_ context.Context, v envelope) (envelope, error) { return v, nil }, routes.OperationID("raw"))
-	api.Post("/mixed", "", func(_ context.Context, v mixed) (leaf, error) { return v.Body, nil }, routes.OperationID("mixed"))
+	api.Post("/mixed", "", func(_ context.Context, v mixed) (leaf, error) { return v.Body.Fields, nil }, routes.OperationID("mixed"))
 	list := api.Routes()
 	h := mustHandler(t, list)
 	doc := generateTypedOpenAPI(t, list)
@@ -366,12 +466,12 @@ func TestJSONSchemaFieldSelection(t *testing.T) {
 }
 
 func TestJSONDecoder(t *testing.T) {
-	type mixed struct {
-		ID    int    `path:"id"`
-		Value string `json:"value"`
-	}
 	type payload struct {
 		Value string `json:"value"`
+	}
+	type mixed struct {
+		Body *payload `body:"json"`
+		ID   int      `path:"id"`
 	}
 	type wire struct {
 		Alias string `json:"alias"`
@@ -383,10 +483,18 @@ func TestJSONDecoder(t *testing.T) {
 		if got != opts {
 			t.Fatalf("options = %+v", got)
 		}
+		if _, ok := dst.(**payload); !ok {
+			t.Fatalf("decoder destination = %T, want **payload", dst)
+		}
 		return decoder.DecodeJSONBodyWithOptions(r, dst, got)
 	}))
 	child := routes.NewBlueprint()
 	child.Post("/mixed/{id}", "", func(_ context.Context, v mixed) (int, error) { return v.ID, nil }, routes.OperationID("mixed"))
+	child.Post("/stream", "", func(_ context.Context, req struct {
+		Body *payload `body:"json,optional"`
+	}) (*payload, error) {
+		return req.Body, nil
+	}, routes.OperationID("stream"))
 	child.Post("/custom", "", func(_ context.Context, v payload) (string, error) { return v.Value, nil },
 		routes.OperationID("custom"), routes.StrictJSON(true), routes.Use(middleware.LimitBody(20)),
 		routes.JSONBody(routes.SchemaOf[wire]("CustomInput"), true),
@@ -414,6 +522,7 @@ func TestJSONDecoder(t *testing.T) {
 		want       string
 	}{
 		{"/mixed/9", `{"id":0,"value":"ok"}`, 200, "9"},
+		{"/mixed/9", "", 400, ""},
 		{"/mixed/9", `{"value":null}`, 400, ""},
 		{"/mixed/invalid", "{}", 400, ""},
 		{"/custom", `{"alias":"ok"}`, 200, `"ok"`},
@@ -431,6 +540,22 @@ func TestJSONDecoder(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != 415 || calls != 2 {
 		t.Fatalf("decoder ran before parameter/media checks: %d, calls %d", w.Code, calls)
+	}
+	for _, tc := range []struct {
+		body, want string
+		calls      int
+	}{
+		{"", "null", 0},
+		{`{"value":"ok"}`, `{"value":"ok"}`, 1},
+	} {
+		before := calls
+		r := httptest.NewRequest("POST", "/stream", io.NopCloser(strings.NewReader(tc.body)))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 || w.Body.String() != tc.want || calls-before != tc.calls {
+			t.Errorf("stream %q: %d %s, decoder calls %d", tc.body, w.Code, w.Body, calls-before)
+		}
 	}
 	doc := generateTypedOpenAPI(t, api.Routes())
 	in := doc.Paths.Value("/custom").Post.RequestBody.Value.Content["application/json"].Schema

@@ -54,11 +54,15 @@ func SuccessStatus(status int) RouteOption {
 	}
 }
 
-// Handle registers a JSON endpoint. Req is a struct with path, query, header or json tags.
+// Handle registers a JSON endpoint. Req is a JSON struct or a struct with path, query, header and body tags.
+// Top-level json fields cannot be combined with other sources.
+// Use body:"json" for the entire JSON value or body:"json,optional" on a pointer for an optional body.
 // Use struct{} for no input. A struct{} result defaults to 204 without a body, other results to 200 JSON.
 // Returning context.Canceled or wrapping it after request cancellation skips the response.
 // Invalid models panic at registration. Path names are checked at mount.
-// Handle 注册 JSON 端点。Req 是带 path、query、header 或 json 标签的结构体。
+// Handle 注册 JSON 端点。Req 可以是纯 JSON 结构体，也可以用 path、query、header 和 body 声明输入。
+// 顶层 json 字段不能与其他来源混用。
+// 用 body:"json" 绑定完整 JSON 值，用指针字段上的 body:"json,optional" 绑定可选请求体。
 // 无输入时使用 struct{}。返回类型为 struct{} 时默认发送 204 空响应，其他类型默认返回 200 JSON。
 // 请求已取消且处理函数返回 context.Canceled 或其包装错误时，不写入响应。
 // 无效模型在注册时 panic，路径参数名在挂载时检查。
@@ -124,14 +128,10 @@ func (b *Blueprint) register[Req any](
 			panic(fmt.Sprintf("routes: %s %s: response: %v", route.Method, route.Path, err))
 		}
 	}
-	handler.paths = input.paths
-	handler.hasParams = len(input.params) != 0
-	if input.bodyPtrType != nil {
-		handler.bodyType = input.bodyPtrType.Elem()
-	}
+	handler.input = input
 	handler.serve = func(w http.ResponseWriter, r *http.Request, cfg typedOptions) error {
-		req, failure := input.bind(r, defaults, cfg.jsonPolicy)
-		if failure != nil {
+		req := defaults
+		if failure := input.bind(r, &req, cfg.jsonPolicy); failure != nil {
 			if httproute.RequestCanceled(r.Context(), failure.Err) {
 				return nil
 			}
@@ -183,7 +183,7 @@ func (h typedHandler) validateContract(r Route) error {
 		if !strings.EqualFold(strings.TrimSpace(r.Method), http.MethodGet) {
 			return errors.New("WebSocket handshake requires GET")
 		}
-		if r.RequestBody != nil || h.bodyType != nil {
+		if r.RequestBody != nil || h.input.body != nil {
 			return errors.New("WebSocket handshake cannot declare a request body")
 		}
 	} else if httproute.StatusForbidsBody(h.status) && h.responseType != reflect.TypeFor[struct{}]() {
@@ -262,7 +262,7 @@ func (h typedHandler) addErrorResponses(out map[string]Response) {
 		}
 	}
 	status := func(code int) { add(strconv.Itoa(code), http.StatusText(code)) }
-	if h.bodyType != nil || h.hasParams {
+	if h.input.body != nil || len(h.input.params) != 0 {
 		status(http.StatusBadRequest)
 	}
 	if h.isWebSocket() {
@@ -271,7 +271,7 @@ func (h typedHandler) addErrorResponses(out map[string]Response) {
 	add("4XX", "Client error")
 	add("5XX", "Server error")
 	status(http.StatusInternalServerError)
-	if h.bodyType != nil {
+	if h.input.body != nil {
 		status(http.StatusRequestEntityTooLarge)
 		status(http.StatusUnsupportedMediaType)
 	}
@@ -312,10 +312,8 @@ func (b *Blueprint) Delete[Req, Resp any](path, summary string, fn func(context.
 type typedHandler struct {
 	typedOptions
 	errorSchema  SchemaRef
-	hasParams    bool
-	paths        []string
+	input        *binder
 	serve        func(http.ResponseWriter, *http.Request, typedOptions) error
-	bodyType     reflect.Type
 	responseType reflect.Type
 }
 
@@ -345,11 +343,14 @@ func (h typedHandler) validatePath(path string, params []Parameter) error {
 		}
 		seen[name] = true
 	}
-	for _, name := range h.paths {
-		if !seen[name] {
-			return fmt.Errorf("model path parameter %q is absent from the route", name)
+	for _, field := range h.input.params {
+		if field.In != ParameterPath {
+			continue
 		}
-		delete(seen, name)
+		if !seen[field.Name] {
+			return fmt.Errorf("model path parameter %q is absent from the route", field.Name)
+		}
+		delete(seen, field.Name)
 	}
 	// Middleware may consume parameters declared outside the request model.
 	// 中间件可使用请求模型之外显式声明的参数。

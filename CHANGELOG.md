@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.6.0 - Unreleased
+
+### Breaking
+
+- Typed routes reject top-level `json` fields alongside `path`, `query`, `header` or `body` fields at registration. Move the JSON members into a payload struct `T` and declare `Body T` with `body:"json"`. The wire format stays the same. Custom decoders now receive `**T` for these requests. A named payload can change OpenAPI component references, so regenerate clients. JSON-only request models remain valid.
+- Typed request models now reserve the top-level `body` tag. Remove or rename unrelated `body` tags before registering these routes.
+
+### Added
+
+- Bind a whole JSON value alongside path, query and header parameters with `body:"json"`. Use `body:"json,optional"` on a pointer to distinguish an absent body from a supplied value. OpenAPI infers the payload type and whether the body is required. See [whole JSON bodies](http/routes/README.md#binding-the-whole-json-body).
+
 ## v0.6.0-beta.3 - 2026-12-31
 
 Typed routes now support [JSON validation and custom decoders](http/routes/README.md#json-limits-and-custom-decoding), [application error mapping](http/routes/README.md#application-errors) and [WebSocket handshake parameters](http/routes/README.md#websocket).

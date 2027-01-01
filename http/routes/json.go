@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"time"
@@ -19,7 +20,7 @@ type jsonPolicy struct {
 }
 
 func (h *typedHandler) inheritJSON(parent jsonPolicy) {
-	if h.bodyType == nil {
+	if h.input.body == nil {
 		return
 	}
 	if h.options == nil {
@@ -32,7 +33,7 @@ func (h *typedHandler) inheritJSON(parent jsonPolicy) {
 		h.decode = parent.decode
 	}
 	if h.decode == nil && h.options != nil && h.options.ValidateFields {
-		jsonmodel.InputFor(reflect.PointerTo(h.bodyType))
+		jsonmodel.InputFor(h.input.body.ptrType)
 	}
 }
 
@@ -53,12 +54,16 @@ func (p jsonPolicy) resolved() (opts decoder.JSONOptions) {
 	return opts
 }
 
-func (p jsonPolicy) decodeBody(r *http.Request, dst any) error {
-	opts := p.resolved()
-	if p.decode != nil {
-		return p.decode(r, dst, opts)
+// Decode into **T to distinguish JSON null from a zero value.
+// 解码到 **T，以区分 JSON null 和零值。
+func (p jsonPolicy) decodeBody(r *http.Request, dst any) *BindingError {
+	if p.decode == nil {
+		p.decode = decoder.DecodeJSONBodyWithOptions
 	}
-	return decoder.DecodeJSONBodyWithOptions(r, dst, opts)
+	if err := p.decode(r, dst, p.resolved()); err != nil || reflect.ValueOf(dst).Elem().IsNil() {
+		return bodyError(err)
+	}
+	return nil
 }
 
 // DefaultJSONOptions replaces the inherited JSON options. Negative limits panic.
@@ -115,27 +120,63 @@ func StrictJSON(enabled bool) RouteOption {
 // JSONBinding reports the built-in decoder's options for the bound body type.
 // JSONBinding 返回内置解码器对实际绑定的请求体类型使用的配置。
 func (h typedHandler) JSONBinding(t reflect.Type) (decoder.JSONOptions, bool) {
-	if h.decode != nil || h.bodyType == nil || h.bodyType != t {
+	if h.decode != nil || h.input.body == nil || h.input.body.ptrType.Elem() != t {
 		return decoder.JSONOptions{}, false
 	}
 	return h.resolved(), true
 }
 
-func (b *binder) compileBody(req reflect.Value, fields []reflect.StructField) (reflect.Type, error) {
-	body := req.Type()
-	if len(b.params) != 0 {
-		if jsonmodel.HasDecoder(body) {
-			return nil, errors.New("custom request decoding requires a JSON-only model")
+type prefixedBody struct {
+	io.ReadCloser
+	first     [1]byte
+	pending   bool
+	remaining int
+}
+
+// Only an optional body with unknown length needs a one-byte presence check.
+// 仅在可选请求体长度未知时读取一个字节，判断是否有正文。
+func probeBody(r *http.Request) (bool, error) {
+	body := &prefixedBody{ReadCloser: r.Body}
+	for {
+		n, err := r.Body.Read(body.first[:])
+		if err != nil && err != io.EOF {
+			return false, err
 		}
-		// Only mixed requests need a separate body type and a field mapping.
-		// 只有混合来源的请求需要单独的请求体类型和字段映射。
-		b.bodyFields = make([]int, len(fields))
-		for i, f := range fields {
-			b.bodyFields[i] = f.Index[0]
+		if n != 0 {
+			body.pending = true
+			r.Body = body
+			return true, nil
 		}
-		body = reflect.StructOf(fields)
+		if err == io.EOF {
+			return false, nil
+		}
 	}
-	return body, checkJSONModel(body, jsonmodel.HasDecoder)
+}
+
+func (b *prefixedBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// An HTTP/1 chunk may stall until the read buffer fills. Split reads at
+	// the decoder's original boundaries, including when the probe ended a chunk.
+	// HTTP/1 分块可能等到读满缓冲区才返回。保留解码器原来的读取边界，
+	// 包括首字节恰好单独占一个分块的情况。
+	if b.pending {
+		b.pending = false
+		b.remaining = len(p) - 1
+		p[0] = b.first[0]
+		return 1, nil
+	}
+	size := len(p)
+	if b.remaining > 0 {
+		p = p[:min(size, b.remaining)]
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.remaining = 0
+	if n == len(p) {
+		b.remaining = size - n
+	}
+	return n, err
 }
 
 // Check each reachable JSON type once, stopping at custom codecs.

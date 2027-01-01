@@ -25,11 +25,15 @@ import (
 )
 
 type updateRequest struct {
-	ID     int64  `path:"id" min:"1"`
-	Tenant string `path:"tenant"`
-	Page   uint8  `query:"page" max:"100" default:"3"`
-	Trace  string `header:"X-Trace,required"`
-	Name   string `json:"name"`
+	ID     int64      `path:"id" min:"1" json:"-"`
+	Tenant string     `path:"tenant"`
+	Page   uint8      `query:"page" max:"100" default:"3"`
+	Trace  string     `header:"X-Trace,required"`
+	Body   updateBody `body:"json"`
+}
+
+type updateBody struct {
+	Name string `json:"name"`
 }
 
 type updateResponse struct {
@@ -48,7 +52,7 @@ func TestTypedRequest(t *testing.T) {
 			t.Fatal("handler called twice")
 		}
 		got = &req
-		return updateResponse{ID: req.ID, Name: req.Name}, nil
+		return updateResponse{ID: req.ID, Name: req.Body.Name}, nil
 	}
 	child := routes.NewBlueprint(routes.DefaultAuth(routes.AuthRequired))
 	child.Put("/items/{id:[0-9]+}", "Update item", update)
@@ -105,7 +109,7 @@ func TestTypedRequest(t *testing.T) {
 				}
 				return
 			}
-			want := updateRequest{ID: 42, Tenant: "override", Page: tc.page, Trace: "req", Name: "ok"}
+			want := updateRequest{ID: 42, Tenant: "override", Page: tc.page, Trace: "req", Body: updateBody{Name: "ok"}}
 			if got == nil || *got != want || w.Body.String() != `{"id":42,"name":"ok"}` {
 				t.Fatalf("%+v %s", got, w.Body)
 			}
@@ -118,11 +122,13 @@ func TestTypedRequestHeaders(t *testing.T) {
 		Accept string `header:"Accept"`
 		Token  string `header:"authorization,required"`
 		Type   string `header:"Content-Type"`
-		ID     int    `json:"id"`
+		Body   struct {
+			ID int `json:"id"`
+		} `body:"json"`
 	}
 	api := routes.NewBlueprint()
 	api.Post("/", "", func(_ context.Context, req input) (struct{}, error) {
-		if req.Accept != "text/plain" || req.Token != "Bearer test" || req.Type != "application/json" || req.ID != 42 {
+		if req.Accept != "text/plain" || req.Token != "Bearer test" || req.Type != "application/json" || req.Body.ID != 42 {
 			t.Fatalf("unexpected input: %+v", req)
 		}
 		return struct{}{}, nil
@@ -132,7 +138,11 @@ func TestTypedRequestHeaders(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer test")
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	mustHandler(t, api.Routes()).ServeHTTP(w, req)
+	list := api.Routes()
+	// Editing the documented parameters must not change the registered bindings.
+	// 修改文档中的参数不能改变已注册的绑定。
+	list[0].Parameters[1].Name = "X-Token"
+	mustHandler(t, list).ServeHTTP(w, req)
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
@@ -312,8 +322,8 @@ func TestStrictJSON(t *testing.T) {
 	api.Include("/api", child)
 	mixed := routes.NewBlueprint()
 	mixed.Post("/mixed", "", func(context.Context, struct {
-		Filter string `query:"filter"`
-		Name   string `json:"name"`
+		Filter string     `query:"filter"`
+		Body   updateBody `body:"json"`
 	}) (struct{}, error) {
 		return struct{}{}, nil
 	}, routes.OperationID("mixed"), routes.MapBindingError(func(_ *http.Request, e routes.BindingError) error {
@@ -728,6 +738,34 @@ func TestTypedDeclarations(t *testing.T) {
 	}](t)
 	rejectRequest[struct {
 		ID int `json:"id" min:"1"`
+	}](t)
+	rejectRequest[struct {
+		Body int `body:"json,optional"`
+	}](t)
+	rejectRequest[struct {
+		Body **int `body:"json,optional"`
+	}](t)
+	rejectRequest[struct {
+		Body int `body:"json,unknown"`
+	}](t)
+	rejectRequest[struct {
+		Body string `body:"json" query:"body"`
+	}](t)
+	rejectRequest[struct {
+		Body int    `body:"json"`
+		Name string `json:"name"`
+	}](t)
+	rejectRequest[struct {
+		ID   int        `path:"id"`
+		Body updateBody `json:",embed"`
+	}](t)
+	rejectRequest[struct {
+		Name  string `json:"name"`
+		Trace string `header:"X-Trace"`
+	}](t)
+	rejectRequest[struct {
+		First  int `body:"json"`
+		Second int `body:"json"`
 	}](t)
 	rejectRequest[duplicate](t)
 	rejectRequest[struct {

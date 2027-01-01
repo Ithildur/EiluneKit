@@ -548,6 +548,7 @@ func routeError(index int, route routes.Route, err error) error {
 type schemaKey struct {
 	routes.SchemaRef
 	schemaPolicy
+	boundBody      bool
 	validateFields bool
 }
 
@@ -569,6 +570,7 @@ func contentKey(ref routes.SchemaRef, mediaType string, request *routes.Route) s
 		return key
 	}
 	if opts, bound := h.JSONBinding(ref.Type); bound {
+		key.boundBody = true
 		key.loose = !opts.DisallowUnknownFields && !hasDecoder(ref.Type)
 		key.validateFields = opts.ValidateFields
 		key.rejectNull = opts.RejectNull
@@ -686,7 +688,13 @@ func (b *builder) reflectSchema(ref schemaKey) (schema *jsonschema.Schema, nulla
 		return nil, false, err
 	}
 	b.applyJSONFields(wire, schema, ref)
-	return schema, nullable && !ref.rejectNull, nil
+	// An optional body may be absent. A present body cannot be JSON null,
+	// even when nested raw values may contain null.
+	// 可选请求体可以缺失。即使嵌套的原始值允许 null，请求体本身也不能是 null。
+	if ref.boundBody && !ref.rejectNull && untypedJSON(wire) {
+		schema.Not = &jsonschema.Schema{Type: "null"}
+	}
+	return schema, nullable && !ref.boundBody && !ref.rejectNull, nil
 }
 
 // Keep number tokens intact, including large integers and signed zero.

@@ -88,12 +88,16 @@ SPA 兜底应通过 `NotFound` 接入，不要在 API 端点旁注册全局 `/*`
 `NewBlueprint()` 的 `Get`、`Post`、`Put`、`Patch`、`Delete` 和 `Handle` 从 `func(context.Context, Req) (Resp, error)` 推导请求和响应类型。无输入时使用 `struct{}`。
 
 ```go
+type itemBody struct {
+	Name string `json:"name"`
+}
+
 type renameRequest struct {
-	Tenant string `path:"tenant"`
-	ID     int64  `path:"id" min:"1"`
-	Notify bool   `query:"notify" default:"true"`
-	Trace  string `header:"X-Trace,required"`
-	Name   string `json:"name"`
+	Tenant string   `path:"tenant"`
+	ID     int64    `path:"id" min:"1"`
+	Notify bool     `query:"notify" default:"true"`
+	Trace  string   `header:"X-Trace,required"`
+	Body   itemBody `body:"json"`
 }
 
 type itemResponse struct {
@@ -102,7 +106,7 @@ type itemResponse struct {
 }
 
 func rename(ctx context.Context, req renameRequest) (itemResponse, error) {
-	return items.Rename(ctx, req.Tenant, req.ID, req.Name, req.Notify, req.Trace)
+	return items.Rename(ctx, req.Tenant, req.ID, req.Body.Name, req.Notify, req.Trace)
 }
 ```
 
@@ -116,10 +120,10 @@ routeList := api.RoutesAt("/tenants/{tenant}")
 handler, err := routes.NewHandler(routeList, routes.HandlerOptions{})
 ```
 
-示例中 `items` 由应用提供。请求 `PATCH /tenants/acme/items/42?notify=false` 携带 `X-Trace`、`Content-Type: application/json` 和 `{"name":"kit"}` 时，处理函数收到 `ID=42`、`Tenant="acme"` 和 `Notify=false`。
+示例中 `items` 由应用提供。请求 `PATCH /tenants/acme/items/42?notify=false` 携带 `X-Trace`、`Content-Type: application/json` 和 `{"name":"kit"}` 时，处理函数收到 `ID=42`、`Tenant="acme"`、`Notify=false` 和 `Body.Name="kit"`。
 
 - 编译器检查函数签名。注册时解析标签和默认值，非结构体请求、来源冲突、缺少标签或不支持的参数类型会 panic。只有导出字段可以声明输入绑定。每个导出字段声明一个来源，忽略字段用 `json:"-"`。
-- 注册时检查请求和响应结构体中的 JSON 字段名冲突，包括嵌套结构体。为避免调用业务解码方法，带自定义解码器的类型跳过这项检查。未导出的嵌入字段需用 `json:"-"` 排除。只有纯 JSON 请求模型可以自定义整个请求的解码方式。混合绑定时可在具名请求体字段上实现自定义解码。
+- 注册时检查请求和响应结构体中的 JSON 字段名冲突，包括嵌套结构体。为避免调用业务解码方法，带自定义解码器的类型跳过这项检查。未导出的嵌入字段需用 `json:"-"` 排除。自定义 JSON 解码方法应在请求体类型（如 `itemBody`）上实现。
 - 挂载时按名称核对 `path` 标签和最终路径，名称必须唯一，字段顺序不限。端点自身的路径参数通过 `path` 绑定，通配符用 `path:"*"`。仅由中间件等组件读取的具名参数可通过 `routes.Parameters` 声明。动态前缀参数可用 `path` 绑定，未声明时自动推导为必填字符串。
 - `path`、`query`、`header` 支持字符串、布尔值、十进制有符号和无符号整数（不含 `uintptr`）、有限浮点数和 `uuid.UUID`。查询参数和请求头只接收单值，缺失时使用零值或 `default`。加 `,required` 要求该参数存在，不能同时声明默认值。
 - `query`、`header` 还支持上述类型的单层指针。给 `Enabled *bool` 添加 `query:"enabled"` 时，缺失得到 `nil`，`?enabled=false` 得到指向 `false` 的指针。对 `*string`，`?text=` 得到指向空字符串的指针。每个请求独立持有指针值，包括默认值。OpenAPI 使用底层类型，通过 `required` 表示是否必填。
@@ -127,8 +131,8 @@ handler, err := routes.NewHandler(routeList, routes.HandlerOptions{})
 - 字段不支持范围约束、边界无法按字段类型解析、`min > max` 或显式默认值越界时，注册会 panic。范围约束不影响参数是否必填。可选参数缺失且没有默认值时保留零值。
 - 请求头名称必须是合法的 HTTP token。`header:"Host"` 读取 `Request.Host`。HTTP 处理函数可以绑定 `Accept`、`Authorization` 和 `Content-Type`。可选的 OpenAPI 生成器会拒绝将这三个名称声明为请求头参数。需要生成文档时，通过 `routes.HTTP(ctx).Request.Header` 或中间件读取它们，并单独声明媒体类型或安全方案。
 - JSON 请求和响应中的时长需要明确单位。注册时拒绝直接使用 `time.Duration`。可使用 `TimeoutMS int64` 这样的整数字段，或自定义 JSON 编码或解码的类型。
-- 有 `json` 字段时必须提交非 null 的 `application/json` 请求体。字段名默认区分大小写，未知字段默认忽略，缺失字段取零值。请求体不能覆盖其他来源的字段。按需用 `LimitBody` 限制大小。
-- 纯 JSON 请求直接解码到请求类型。参数绑定和混合请求按预先记录的字段索引用反射赋值。默认情况下，参数或 JSON 错误返回 400，超出配置的大小限制返回 413，媒体类型错误返回 415。
+- 只接收 JSON 时，可直接用带 `json` 标签的结构体（如 `itemBody`）作为请求类型。同时绑定 `path`、`query` 或 `header` 参数时，将请求体放在一个带 `body:"json"` 标签的字段中。顶层 `json` 字段与其他输入来源混用会在注册时 panic。
+- JSON 请求体不能为 null。默认区分字段名大小写，忽略未知字段，缺失字段取零值。用 `LimitBody` 限制请求体大小。参数或 JSON 错误默认返回 400，超出请求体大小限制返回 413，媒体类型错误返回 415。
 
 在 Blueprint 上启用严格 JSON 绑定后，可以为个别端点关闭。
 
@@ -141,6 +145,43 @@ api.Post("/webhook", "Receive event", receiveEvent, routes.StrictJSON(false))
 `Include` 和 `Add` 仅在路由未指定策略时继承父蓝图的设置。严格模式将未知字段映射为 `InvalidJSON`，包括默认匹配规则下的大小写错误和嵌套结构体中的未知字段。缺失字段仍取零值。JSON v2 的显式规则继续生效，`case:ignore` 允许其他拼写，`json:",embed"` 的兜底 map 按值类型接收额外字段。
 
 OpenAPI 对普通请求结构体按绑定策略描述额外字段，严格模式生成 `additionalProperties: false`。兜底 map 的值类型决定额外字段的 Schema。`case:ignore` 字段只公布标签中的标准拼写。手动解码的请求体、替换模型和自定义解码器接管的子树不继承宽松策略。自定义解码器的实际规则可通过 `JSONSchema` 声明。
+
+### 绑定整个 JSON 请求体
+
+带 `body` 标签的导出字段接收整个 JSON 值，字段名不会在请求体中增加一层包装。声明多个 `body` 字段会在注册时 panic。
+
+```go
+type cancelRequest struct {
+	ID   int      `path:"id"`
+	Body struct{} `body:"json"`
+}
+
+type removeRequest struct {
+	ID   int            `path:"id"`
+	Body *DeleteOptions `body:"json,optional"`
+}
+
+type actionRequest struct {
+	Action string         `path:"action"`
+	Body   jsontext.Value `body:"json"`
+}
+
+api.Post("/jobs/{id}/cancel", "Cancel job", cancel, routes.StrictJSON(true))
+api.Delete("/items/{id}", "Delete item", remove)
+api.Post("/actions/{action}", "Run action", run)
+```
+
+| 请求模型 | 无请求体 | `{}` | JSON `null` |
+| --- | --- | --- | --- |
+| `struct{}` 或只有参数 | 跳过绑定 | 跳过绑定 | 跳过绑定 |
+| 启用严格模式的 `cancelRequest` | 400 | 接受 | 400 |
+| `removeRequest` | `Body == nil` | 满足 `DeleteOptions` 的约束时为非 nil | 400 |
+
+`body:"json"` 支持值或单层指针，`body:"json,optional"` 要求单层指针。两者与纯 JSON 请求使用相同的解码配置和错误映射。严格模式下，标记为 `body:"json"` 的 `struct{}` 字段只接受空对象。顶层数组可用切片接收。需要原始 JSON 时，使用 `encoding/json/jsontext` 包的 `jsontext.Value`，由处理函数决定如何解释。
+
+有请求体时必须使用 `Content-Type: application/json`。只含空白字符的请求体无效。可选请求体长度未知时，读取首字节前遇到 EOF 表示无请求体。明确指定了不支持的媒体类型时，Kit 在读取前拒绝请求。未指定媒体类型时，Kit 等待首字节或 EOF。
+
+OpenAPI 使用字段的底层类型，根据标签设置 `requestBody.required`。可选指针表示请求体是否存在，顶层 JSON `null` 始终无效。`routes.JSONBody` 只修改文档契约。
 
 ### JSON 限制与自定义解码
 
@@ -187,9 +228,9 @@ if field, ok := errors.AsType[*json.SemanticError](e); ok && errors.Is(field, de
 
 绑定失败后，Kit 只复查已收到的字节。其中的重复键或超限错误可能优先于类型不匹配或未知字段。后续上传的错误不会覆盖本次拒绝。字符串和键的解码字节数超过上限时，即使 token 尚未结束也可提前拒绝。使用 `middleware.LimitBody` 限制总字节数。
 
-在 HTTP/1.x 长连接上，上传期间参数或请求体绑定失败时，强类型路由会请求启用全双工，让 `net/http` 在读完剩余请求体前返回 400、413 或 415。响应写入器的包装层需要支持 `EnableFullDuplex` 或通过 `Unwrap` 暴露底层写入器。请通过 `http.Server.ReadTimeout` 限制读取慢速上传的时间，包括返回响应后读取剩余正文的时间。
+在 HTTP/1.x 长连接上，上传期间参数或请求体绑定失败时，强类型路由会请求启用全双工，让 `net/http` 在读完剩余请求体前返回 400、413 或 415。响应写入器的包装层需要支持 `EnableFullDuplex` 或通过 `Unwrap` 暴露底层写入器。HTTP/1.1 的单个分块未传完时，`net/http` 仍可能等待读取更多字节。请通过 `http.Server.ReadTimeout` 限制读取慢速上传的时间，包括返回响应后读取剩余正文的时间。
 
-`DefaultJSONDecoder` 和 `JSONDecoder` 接受 `func(*http.Request, any, decoder.JSONOptions) error`。Kit 先检查参数、请求体是否存在和媒体类型。解码器负责按最终配置解码恰好一个 JSON 值。目标参数是请求体指针的地址。遇到 JSON null 时，保持该指针为 nil。混合绑定使用只包含 JSON 字段的动态结构体。调用 `decoder.DecodeJSONBodyWithOptions(r, dst, opts)` 可复用内置检查。包装错误时需保留请求取消和超限原因。
+`DefaultJSONDecoder` 和 `JSONDecoder` 接受 `func(*http.Request, any, decoder.JSONOptions) error`。Kit 先检查参数、请求体是否存在和媒体类型。解码器负责按最终配置解码恰好一个 JSON 值。目标参数是请求体指针的地址。遇到 JSON null 时，保持该指针为 nil。纯 JSON 请求类型为 `T` 或 `body` 字段类型为 `T`、`*T` 时，目标类型均为 `**T`。可选请求体缺失时，Kit 不调用解码器。调用 `decoder.DecodeJSONBodyWithOptions(r, dst, opts)` 可复用内置检查。包装错误时需保留请求取消和超限原因。
 
 即使关闭 `ValidateFields`，OpenAPI 仍会推导必填成员。对内置解码器推导的请求模型，OpenAPI 会应用 `maxItems`、`maxProperties` 和非空约束。显式 `jsonschema:"nullable"` 与 `ValidateFields` 或 `RejectNull` 冲突时，生成失败。嵌套深度和字节上限不会转换为字符长度约束。替换解码器后，由应用使用 `JSONBody`、`JSONSchema` 或 `JSONSchemaAlias` 描述实际传输格式。文档选项不改变绑定行为。
 
@@ -296,7 +337,7 @@ api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
 | `InvalidQuery`（查询串格式错误） | `SourceQuery` | 400 `invalid_query` |
 | `MissingParameter`（缺少必填参数）、`RepeatedParameter`（重复参数） | `SourceQuery`、`SourceHeader` | 400 `invalid_parameter` |
 | `InvalidParameter`（转换失败或数值越界） | `SourcePath`、`SourceQuery`、`SourceHeader` | 400 `invalid_parameter` |
-| `InvalidJSON`（含缺少请求体或值为 null） | `SourceBody` | 400 `invalid_json` |
+| `InvalidJSON`（含缺少必填请求体或顶层值为 null） | `SourceBody` | 400 `invalid_json` |
 | `UnsupportedMediaType`（媒体类型不支持） | `SourceBody` | 415 `unsupported_media_type` |
 | `BodyTooLarge`（请求体超限） | `SourceBody` | 413 `body_too_large` |
 
@@ -310,13 +351,13 @@ api.Patch("/tenants/{tenant}/items/{id}", "Rename item", rename,
 
 ```go
 type putRequest struct {
-	ID   int64  `path:"id"`
-	Name string `json:"name"`
+	ID   int64    `path:"id"`
+	Body itemBody `body:"json"`
 }
 
 func putItem(ctx context.Context, req putRequest) (itemResponse, error) {
 	h := routes.HTTP(ctx)
-	item, changed, err := items.Put(ctx, req)
+	item, changed, err := items.Put(ctx, req.ID, req.Body)
 	if errors.Is(err, ErrConflict) {
 		h.SetStatus(http.StatusConflict)
 		return item, nil

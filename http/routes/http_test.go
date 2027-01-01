@@ -122,6 +122,12 @@ func TestWebSocketDeclarations(t *testing.T) {
 		}
 		api.WebSocket("/", "", func(http.ResponseWriter, *http.Request, body) {})
 	})
+	mustPanic(t, func() {
+		type optional struct {
+			Body *struct{} `body:"json,optional"`
+		}
+		api.WebSocket("/", "", func(http.ResponseWriter, *http.Request, optional) {})
+	})
 	for _, opt := range []routes.RouteOption{
 		routes.JSONBody(routes.SchemaOf[string](""), true), routes.StrictJSON(true), routes.SuccessStatus(204),
 		routes.JSONResponse(101, "Unexpected body", routes.SchemaOf[string]("")),

@@ -84,7 +84,7 @@ func TestGenerateOpenAPI31Contract(t *testing.T) {
 	type request struct {
 		ID     decimalQuantity     `path:"widgetID" min:"9007199254740993" max:"18446744073709551615"`
 		Lookup bool                `query:"widgetID"`
-		Body   updateWidgetRequest `json:",embed"`
+		Body   updateWidgetRequest `body:"json"`
 	}
 	api := routes.NewBlueprint()
 	api.Put(

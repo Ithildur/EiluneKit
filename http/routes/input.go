@@ -13,130 +13,141 @@ import (
 
 	"github.com/Ithildur/EiluneKit/http/decoder"
 	"github.com/Ithildur/EiluneKit/internal/httproute"
+	"github.com/Ithildur/EiluneKit/internal/jsonmodel"
 )
 
 type binder struct {
-	params      []parameterBinding
-	paths       []string
-	hasQuery    bool
-	bodyPtrType reflect.Type
-	bodyFields  []int
+	params   []parameterBinding
+	hasQuery bool
+	body     *bodyBinding
+}
+
+type bodyBinding struct {
+	// A nil index binds the request itself.
+	// 索引为 nil 时直接绑定请求结构体。
+	index    []int
+	ptrType  reflect.Type
+	optional bool
 }
 
 type parameterBinding struct {
-	index    int
-	source   BindingSource
-	name     string
-	required bool
-	pointer  bool
-	bits     int
-	bounds   *parameterBounds
+	Parameter
+	index   int
+	pointer bool
+	bits    int
 }
 
-func compileBinder(route *Route, defaults reflect.Value) (binder, error) {
+func compileBinder(route *Route, defaults reflect.Value) (*binder, error) {
 	t := defaults.Type()
-	var plan binder
 	if t.Kind() != reflect.Struct {
-		return plan, fmt.Errorf("request %s must be a struct", t)
+		return nil, fmt.Errorf("request %s must be a struct", t)
 	}
-	seen := make(map[string]bool)
-	var body []reflect.StructField
+	plan := new(binder)
+	seen := make(map[[2]string]bool)
+	var jsonField string
 	for i := range t.NumField() {
 		f := t.Field(i)
-		jsonTag, hasJSON := f.Tag.Lookup("json")
-		inBody := hasJSON && jsonTag != "-"
-		param, err := parameterTag(f, inBody)
+		source, tag, err := inputTag(f)
 		if err != nil {
-			return plan, fmt.Errorf("%s.%s: %w", t, f.Name, err)
+			return nil, fmt.Errorf("%s.%s: %w", t, f.Name, err)
 		}
-		if !f.IsExported() {
-			if param.In != "" || inBody {
-				return plan, fmt.Errorf("%s.%s: input fields must be exported", t, f.Name)
-			}
-			if f.Anonymous && jsonTag != "-" {
-				return plan, fmt.Errorf("%s.%s: unexported embedded fields must be excluded with json:\"-\"", t, f.Name)
-			}
+		switch source {
+		case "":
 			continue
-		}
-		if param.In == "" {
-			if !hasJSON {
-				return plan, fmt.Errorf("%s.%s requires a path, query, header or json tag", t, f.Name)
+		case "json":
+			jsonField = f.Name
+		case "body":
+			if plan.body != nil {
+				return nil, fmt.Errorf("%s.%s: duplicate body field", t, f.Name)
 			}
-			if inBody {
-				body = append(body, f)
+			plan.body, err = compileBody(f, tag)
+			if err != nil {
+				return nil, fmt.Errorf("%s.%s: %w", t, f.Name, err)
 			}
-			continue
-		}
-		key := string(param.In) + ":" + param.Name
-		if seen[key] {
-			return plan, fmt.Errorf("duplicate %s parameter %q", param.In, param.Name)
-		}
-		seen[key] = true
-		field, err := compileParameter(f, &param)
-		if err != nil {
-			return plan, fmt.Errorf("%s.%s: %w", t, f.Name, err)
-		}
-		if value, ok := f.Tag.Lookup("default"); ok {
-			if param.Required {
-				return plan, fmt.Errorf("%s.%s: required parameter cannot have a default", t, f.Name)
+		default:
+			p, err := compileParameter(f, ParameterLocation(source), tag, defaults)
+			if err != nil {
+				return nil, fmt.Errorf("%s.%s: %w", t, f.Name, err)
 			}
-			if err := field.bindValue(defaults.Field(i), value); err != nil {
-				return plan, fmt.Errorf("%s.%s: invalid default %q: %w", t, f.Name, value, err)
+			key := [2]string{source, p.Name}
+			if seen[key] {
+				return nil, fmt.Errorf("duplicate %s parameter %q", source, p.Name)
+			}
+			seen[key] = true
+			if plan.params == nil {
+				plan.params = make([]parameterBinding, 0, t.NumField())
+			}
+			plan.params = append(plan.params, p)
+			plan.hasQuery = plan.hasQuery || p.In == ParameterQuery
+			if p.In != ParameterPath || p.Name != "*" {
+				route.Parameters = append(route.Parameters, p.Parameter)
 			}
 		}
-		plan.params = append(plan.params, field)
-		switch param.In {
-		case ParameterPath:
-			plan.paths = append(plan.paths, param.Name)
-			if param.Name == "*" {
-				continue
-			}
-		case ParameterQuery:
-			plan.hasQuery = true
-		}
-		route.Parameters = append(route.Parameters, param)
 	}
-	if len(body) > 0 {
-		bodyType, err := plan.compileBody(defaults, body)
-		if err != nil {
-			return plan, fmt.Errorf("%s: %w", t, err)
+	if jsonField != "" {
+		if len(plan.params) != 0 || plan.body != nil {
+			return nil, fmt.Errorf("%s.%s: move JSON fields into a single body:\"json\" field when binding other inputs", t, jsonField)
 		}
-		plan.bodyPtrType = reflect.PointerTo(bodyType)
-		JSONBody(SchemaRef{Type: bodyType}, true)(route)
+		plan.body = &bodyBinding{ptrType: reflect.PointerTo(t)}
+	}
+	if body := plan.body; body != nil {
+		typ := body.ptrType.Elem()
+		if err := checkJSONModel(typ, jsonmodel.HasDecoder); err != nil {
+			return nil, fmt.Errorf("%s: %w", t, err)
+		}
+		JSONBody(SchemaRef{Type: typ}, !body.optional)(route)
 	}
 	return plan, nil
 }
 
-func parameterTag(f reflect.StructField, inBody bool) (Parameter, error) {
-	var param Parameter
-	for _, source := range []ParameterLocation{ParameterPath, ParameterQuery, ParameterHeader} {
-		tag, ok := f.Tag.Lookup(string(source))
-		if !ok {
+func inputTag(f reflect.StructField) (source, tag string, err error) {
+	for _, key := range []string{"path", "query", "header", "body", "json"} {
+		value, ok := f.Tag.Lookup(key)
+		if !ok || key == "json" && value == "-" {
 			continue
 		}
-		if inBody || param.In != "" {
-			return param, errors.New("multiple input sources")
+		if !f.IsExported() {
+			return "", "", errors.New("input fields must be exported")
 		}
-		name, option, hasOption := strings.Cut(tag, ",")
-		if name == "" || strings.TrimSpace(name) != name || hasOption && option != "required" {
-			return param, fmt.Errorf("invalid %s tag %q", source, tag)
+		if source != "" {
+			return "", "", errors.New("multiple input sources")
 		}
-		if source == ParameterHeader {
-			if !httproute.ValidHeaderName(name) {
-				return param, fmt.Errorf("invalid header name %q", name)
-			}
-			name = http.CanonicalHeaderKey(name)
-		}
-		param = Parameter{Name: name, In: source, Required: source == ParameterPath || option == "required"}
+		source, tag = key, value
 	}
-	if param.In == "" {
-		for _, tag := range []string{"min", "max", "default"} {
-			if _, ok := f.Tag.Lookup(tag); ok {
-				return param, fmt.Errorf("%s requires a path, query or header parameter", tag)
-			}
+	if source == "" && f.Tag.Get("json") != "-" {
+		if f.IsExported() {
+			return "", "", errors.New("missing path, query, header, body or json tag")
+		}
+		if f.Anonymous {
+			return "", "", errors.New("unexported embedded fields must be excluded with json:\"-\"")
 		}
 	}
-	return param, nil
+	switch source {
+	case "", "body", "json":
+		for _, key := range []string{"min", "max", "default"} {
+			if _, ok := f.Tag.Lookup(key); ok {
+				return "", "", fmt.Errorf("%s requires a path, query or header parameter", key)
+			}
+		}
+	}
+	return source, tag, nil
+}
+
+func compileBody(f reflect.StructField, tag string) (*bodyBinding, error) {
+	if tag != "json" && tag != "json,optional" {
+		return nil, fmt.Errorf("invalid body tag %q", tag)
+	}
+	optional := tag == "json,optional"
+	t := f.Type
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+		if t.Kind() == reflect.Pointer {
+			return nil, errors.New("body accepts at most one pointer")
+		}
+	} else if optional {
+		return nil, errors.New("optional body requires a pointer")
+	}
+	return &bodyBinding{ptrType: reflect.PointerTo(t), index: f.Index, optional: optional}, nil
 }
 
 // Parameter binding ignores methods on named types, including JSON schema hooks.
@@ -151,10 +162,20 @@ var scalarTypes = map[reflect.Kind]reflect.Type{
 	reflect.Float32: reflect.TypeFor[float32](), reflect.Float64: reflect.TypeFor[float64](),
 }
 
-func compileParameter(field reflect.StructField, param *Parameter) (parameterBinding, error) {
-	f := parameterBinding{index: field.Index[0], source: BindingSource(param.In), name: param.Name, required: param.Required}
+func compileParameter(field reflect.StructField, in ParameterLocation, rawTag string, defaults reflect.Value) (parameterBinding, error) {
+	name, option, hasOption := strings.Cut(rawTag, ",")
+	if name == "" || strings.TrimSpace(name) != name || hasOption && option != "required" {
+		return parameterBinding{}, fmt.Errorf("invalid %s tag %q", in, rawTag)
+	}
+	if in == ParameterHeader {
+		if !httproute.ValidHeaderName(name) {
+			return parameterBinding{}, fmt.Errorf("invalid header name %q", name)
+		}
+		name = http.CanonicalHeaderKey(name)
+	}
+	f := parameterBinding{index: field.Index[0], In: in, Name: name, Required: in == ParameterPath || option == "required"}
 	typ := field.Type
-	if typ.Kind() == reflect.Pointer && param.In != ParameterPath {
+	if typ.Kind() == reflect.Pointer && in != ParameterPath {
 		f.pointer = true
 		typ = typ.Elem()
 	}
@@ -163,11 +184,11 @@ func compileParameter(field reflect.StructField, param *Parameter) (parameterBin
 	case typ == reflect.TypeFor[uuid.UUID]():
 		t = typ
 	case t == nil:
-		return f, fmt.Errorf("unsupported %s type %s", f.source, field.Type)
+		return f, fmt.Errorf("unsupported %s type %s", f.In, field.Type)
 	case t.Kind() != reflect.String && t.Kind() != reflect.Bool:
 		f.bits = t.Bits()
 	}
-	param.Schema.Type = t
+	f.Schema.Type = t
 	for _, tag := range []string{"min", "max"} {
 		raw, ok := field.Tag.Lookup(tag)
 		if !ok {
@@ -192,8 +213,35 @@ func compileParameter(field reflect.StructField, param *Parameter) (parameterBin
 		}
 		f.bounds.max = v
 	}
-	param.bounds = f.bounds
+	if value, ok := field.Tag.Lookup("default"); ok {
+		if f.Required {
+			return f, errors.New("required parameter cannot have a default")
+		}
+		if err := f.bindValue(defaults.Field(f.index), value); err != nil {
+			return f, fmt.Errorf("invalid default %q: %w", value, err)
+		}
+	}
 	return f, nil
+}
+
+func (b *binder) bind[T any](r *http.Request, req *T, policy jsonPolicy) *BindingError {
+	dst := reflect.ValueOf(req).Elem()
+	body := b.body
+	if err := b.bindParameters(r, dst); err != nil || body == nil {
+		return err
+	}
+	if ok, err := body.prepare(r); err != nil || !ok {
+		return err
+	}
+	if body.index != nil {
+		return body.bindField(r, dst.FieldByIndex(body.index), policy)
+	}
+	var value *T
+	if err := policy.decodeBody(r, &value); err != nil {
+		return err
+	}
+	*req = *value
+	return nil
 }
 
 func (b *binder) bindParameters(r *http.Request, dst reflect.Value) *BindingError {
@@ -205,7 +253,8 @@ func (b *binder) bindParameters(r *http.Request, dst reflect.Value) *BindingErro
 			return &BindingError{Kind: InvalidQuery, Source: SourceQuery, Err: err}
 		}
 	}
-	for _, field := range b.params {
+	for i := range b.params {
+		field := &b.params[i]
 		if failure := field.read(r, query, dst.Field(field.index)); failure != nil {
 			return failure
 		}
@@ -214,26 +263,26 @@ func (b *binder) bindParameters(r *http.Request, dst reflect.Value) *BindingErro
 }
 
 func (f *parameterBinding) failure(kind BindingErrorKind, err error) *BindingError {
-	return &BindingError{Kind: kind, Source: f.source, Name: f.name, Err: err}
+	return &BindingError{Kind: kind, Source: BindingSource(f.In), Name: f.Name, Err: err}
 }
 
 func (f *parameterBinding) read(r *http.Request, query url.Values, dst reflect.Value) *BindingError {
 	var values []string
-	switch f.source {
-	case SourcePath:
-		values = []string{r.PathValue(f.name)}
-	case SourceQuery:
-		values = query[f.name]
-	case SourceHeader:
-		if f.name != "Host" {
-			values = r.Header.Values(f.name)
+	switch f.In {
+	case ParameterPath:
+		values = []string{r.PathValue(f.Name)}
+	case ParameterQuery:
+		values = query[f.Name]
+	case ParameterHeader:
+		if f.Name != "Host" {
+			values = r.Header.Values(f.Name)
 		} else if r.Host != "" {
 			values = []string{r.Host}
 		}
 	}
 	switch len(values) {
 	case 0:
-		if f.required {
+		if f.Required {
 			return f.failure(MissingParameter, nil)
 		}
 		if f.pointer && !dst.IsNil() {
@@ -253,40 +302,41 @@ func (f *parameterBinding) read(r *http.Request, query url.Values, dst reflect.V
 	return nil
 }
 
-func (b *binder) bind[T any](r *http.Request, req T, policy jsonPolicy) (T, *BindingError) {
-	if len(b.params) != 0 {
-		if failure := b.bindParameters(r, reflect.ValueOf(&req).Elem()); failure != nil {
-			return req, failure
-		}
-	}
-	if b.bodyPtrType == nil {
-		return req, nil
-	}
+func (b *bodyBinding) prepare(r *http.Request) (bool, *BindingError) {
 	if !httproute.HasBody(r) {
-		return req, &BindingError{Kind: InvalidJSON, Source: SourceBody}
-	}
-	if !decoder.IsJSON(r.Header.Get("Content-Type")) {
-		return req, &BindingError{Kind: UnsupportedMediaType, Source: SourceBody}
-	}
-	// Decode through a pointer so JSON null cannot become a zero-valued request.
-	// 通过指针解码，避免把 JSON null 当成零值请求。
-	if b.bodyFields == nil {
-		var body *T
-		if err := policy.decodeBody(r, &body); err != nil || body == nil {
-			return req, bodyError(err)
+		if b.optional {
+			return false, nil
 		}
-		return *body, nil
+		return false, &BindingError{Kind: InvalidJSON, Source: SourceBody}
 	}
-	value := reflect.New(b.bodyPtrType)
-	if err := policy.decodeBody(r, value.Interface()); err != nil || value.Elem().IsNil() {
-		return req, bodyError(err)
+	media := r.Header.Get("Content-Type")
+	isJSON := decoder.IsJSON(media)
+	if b.optional && r.ContentLength <= 0 && (isJSON || media == "") {
+		present, err := probeBody(r)
+		if err != nil {
+			return false, bodyError(err)
+		}
+		if !present {
+			return false, nil
+		}
 	}
-	body := value.Elem().Elem()
-	dst := reflect.ValueOf(&req).Elem()
-	for i, index := range b.bodyFields {
-		dst.Field(index).Set(body.Field(i))
+	if !isJSON {
+		return false, &BindingError{Kind: UnsupportedMediaType, Source: SourceBody}
 	}
-	return req, nil
+	return true, nil
+}
+
+func (b *bodyBinding) bindField(r *http.Request, dst reflect.Value, policy jsonPolicy) *BindingError {
+	value := reflect.New(b.ptrType)
+	if err := policy.decodeBody(r, value.Interface()); err != nil {
+		return err
+	}
+	body := value.Elem()
+	if dst.Kind() != reflect.Pointer {
+		body = body.Elem()
+	}
+	dst.Set(body)
+	return nil
 }
 
 func bodyError(err error) *BindingError {
